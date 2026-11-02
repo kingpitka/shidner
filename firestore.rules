@@ -1,0 +1,59 @@
+rules_version = '2';
+
+// Shidner access rules. Paste this whole file into Firebase console → Firestore Database → Rules → Publish.
+// The admin is whoever owns the username "matthew" (stored as matthew@shidner.example.com).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isAdmin() {
+      return signedIn() && request.auth.token.email == 'matthew@shidner.example.com';
+    }
+    function usernameFromToken() {
+      return request.auth.token.email.split('@')[0];
+    }
+    function profilePath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+    // A signed-in user whose account exists and hasn't been deleted by the admin.
+    // (get() of a missing profile fails, which denies the request.)
+    function active() {
+      return signedIn() && get(profilePath()).data.status == 'active';
+    }
+
+    // One profile per account: { username, status, createdAt, lastSeen }
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['username', 'status', 'createdAt', 'lastSeen'])
+        && request.resource.data.username == usernameFromToken()
+        && request.resource.data.status == 'active';
+      allow update: if isAdmin()
+        || (signedIn() && request.auth.uid == uid && resource.data.status == 'active'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen']));
+      allow delete: if false;
+
+      // Each user's saved data for each page. Private to that user.
+      // The admin may delete it (when deleting an account) but cannot read it.
+      match /pageData/{docId} {
+        allow read, write: if signedIn() && request.auth.uid == uid && active();
+        allow delete: if isAdmin();
+      }
+    }
+
+    // The page registry. Signed-in users see visible pages; the admin sees and edits everything.
+    match /pages/{pageId} {
+      allow get, list: if isAdmin() || (active() && resource.data.hidden == false);
+      allow write: if isAdmin();
+
+      match /chunks/{chunkId} {
+        allow read: if isAdmin()
+          || (active() && get(/databases/$(database)/documents/pages/$(pageId)).data.hidden == false);
+        allow write: if isAdmin();
+      }
+    }
+  }
+}

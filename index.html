@@ -1,35 +1,102 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Shidner</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Mono:ital,wght@0,300;0,400;0,500;1,300&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Shidner</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230d0d0d'/%3E%3Ctext x='16' y='25' font-family='Impact,Arial Black,sans-serif' font-size='24' text-anchor='middle' fill='%23ff3c00'%3ES%3C/text%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Mono:wght@400;500&family=Instrument+Serif:ital@1&display=swap">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
 </head>
 <body>
-  <div id="noise"></div>
 
-  <header>
-    <a href="#/" class="logo" id="logo">SHIDNER</a>
-    <nav>
-      <a href="#/" class="nav-link">Projects</a>
-      <a href="#/about" class="nav-link">About</a>
+<!-- Shown while Firebase checks whether you're signed in -->
+<div id="splash" class="splash"><span class="wordmark">Shid<em>ner</em></span></div>
+
+<!-- Firebase settings missing -->
+<section id="setup" class="center-screen" hidden>
+  <div class="card">
+    <span class="wordmark big">Shid<em>ner</em></span>
+    <h1>Almost there</h1>
+    <p>The site can't reach its database yet. Paste your Firebase settings into <code>firebase-config.js</code>, then reload. The steps are in <code>README.md</code>.</p>
+  </div>
+</section>
+
+<!-- Sign in / create account -->
+<section id="login" class="center-screen" hidden>
+  <form id="login-form" class="card" novalidate>
+    <span class="wordmark big">Shid<em>ner</em></span>
+    <p class="tagline">Projects, tools and notes.</p>
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" id="tab-signin" aria-selected="true">Sign in</button>
+      <button type="button" role="tab" id="tab-signup" aria-selected="false">Create account</button>
+    </div>
+    <label class="field">
+      <span>Username</span>
+      <input id="login-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+    </label>
+    <label class="field">
+      <span>Password</span>
+      <input id="login-pass" name="password" type="password" autocomplete="current-password" required>
+    </label>
+    <label class="field" id="confirm-wrap" hidden>
+      <span>Confirm password</span>
+      <input id="login-pass2" name="password2" type="password" autocomplete="new-password">
+    </label>
+    <p id="signup-hint" class="hint" hidden>Usernames use 3–24 lowercase letters, numbers, hyphens or underscores. Passwords need at least 6 characters.</p>
+    <p id="login-error" class="error" role="alert" hidden></p>
+    <button id="login-submit" class="btn primary wide" type="submit">Sign in</button>
+  </form>
+</section>
+
+<!-- The signed-in app -->
+<div id="app" class="app" hidden>
+  <header class="topbar">
+    <button id="menu-btn" class="icon-btn menu-btn" type="button" aria-label="Show pages" aria-expanded="false" aria-controls="sidebar">
+      <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="square"/></svg>
+    </button>
+    <a class="wordmark" href="#/">Shid<em>ner</em></a>
+    <span id="crumb" class="crumb"></span>
+    <span class="spacer"></span>
+    <span id="sync" class="sync" data-state="idle" role="status" aria-live="polite"></span>
+    <nav class="usernav" aria-label="Account">
+      <a id="nav-admin" href="#/admin" hidden>Admin</a>
+      <a id="nav-account" href="#/account"></a>
+      <button id="signout" type="button">Sign out</button>
     </nav>
   </header>
 
-  <main id="app">
-    <!-- Router renders here -->
+  <aside id="sidebar" class="sidebar" aria-label="Pages">
+    <div class="filter">
+      <input id="filter" type="search" placeholder="Filter pages" aria-label="Filter pages" autocomplete="off">
+    </div>
+    <nav id="tree" class="tree"></nav>
+  </aside>
+  <div id="scrim" class="scrim" hidden></div>
+
+  <main id="main" class="main">
+    <section id="view-home" class="view scroll" hidden></section>
+    <section id="view-page" class="view page-view" hidden>
+      <div id="page-status" class="page-status" hidden></div>
+      <div id="frame-host" class="frame-host"></div>
+    </section>
+    <section id="view-admin" class="view scroll" hidden></section>
+    <section id="view-account" class="view scroll" hidden></section>
   </main>
+</div>
 
-  <footer>
-    <span>SHIDNER</span>
-    <span class="footer-dot">·</span>
-    <span>Built in McCarthy, AK</span>
-  </footer>
-
-  <script src="app.js"></script>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<noscript><p style="padding:24px">Shidner needs JavaScript turned on.</p></noscript>
+<script>
+  // If the app can't load (offline, or a blocked script), say so instead of showing a blank page.
+  setTimeout(function () {
+    var s = document.getElementById('splash');
+    if (s && !s.hidden) s.innerHTML = '<p style="max-width:28rem;padding:16px;text-align:center">Shidner couldn’t load. Check your connection and reload the page.</p>';
+  }, 12000);
+</script>
 </body>
 </html>

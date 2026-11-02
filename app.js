@@ -1,152 +1,816 @@
-// ── SHIDNER APP.JS ────────────────────────────────────────────────────────────
-// Hash-based router. Routes: #/ (home), #/about, #/project/:slug
+// Shidner — site shell: sign-in, page tree, page frames with synced saved data, admin.
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/12.19.0/firebase-app.js';
+import {
+  getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
+  signOut, updatePassword, reauthenticateWithCredential, EmailAuthProvider,
+} from 'https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js';
+import {
+  getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, collection, query, where,
+  writeBatch, serverTimestamp,
+} from 'https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js';
+import { firebaseConfig, ADMIN_USERNAME, USER_EMAIL_DOMAIN } from './firebase-config.js';
 
-const app = document.getElementById('app');
+// ---------------------------------------------------------------- helpers
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const CHUNK = 250000;                 // characters per Firestore document (stays under the 1 MiB limit)
+const MAX_DATA_CHUNKS = 16;           // saved data per page tops out around 4 MB (browser localStorage holds ~5 MB)
+const CLIENT = Math.random().toString(36).slice(2, 8);
+const USERNAME_RE = /^[a-z0-9][a-z0-9_-]{2,23}$/;
 
-// Accent colors cycled per card
-const ACCENTS = ['#ff3c00', '#0057ff', '#c8ff00', '#ff0090', '#0057ff', '#ff3c00'];
+const chunk = (s, n = CHUNK) => { const out = []; for (let i = 0; i < s.length; i += n) out.push(s.slice(i, i + n)); return out.length ? out : ['']; };
+const emailFor = u => `${u}@${USER_EMAIL_DOMAIN}`;
+const usernameOf = user => (user?.email || '').split('@')[0];
+const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+const fmtDate = ts => { const d = ts?.toDate?.(); return d ? d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '—'; };
+const slugify = s => s.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/ß/g, 'ss')
+  .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'page';
 
-// ── ROUTER ────────────────────────────────────────────────────────────────────
-function router() {
-  const hash = window.location.hash || '#/';
-  const [, route, ...rest] = hash.split('/');
-
-  if (hash === '#/' || hash === '#') {
-    renderHome();
-  } else if (hash === '#/about') {
-    renderAbout();
-  } else if (hash.startsWith('#/project/')) {
-    const slug = rest.join('/');
-    renderProject(slug);
-  } else {
-    renderNotFound();
-  }
+let toastTimer;
+function toast(msg, ms = 2600) {
+  const t = $('#toast');
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, ms);
+}
+function show(id) {
+  for (const s of ['#splash', '#setup', '#login', '#app']) $(s).hidden = s !== id;
+}
+function friendlyError(err) {
+  const code = err?.code || '';
+  const map = {
+    'auth/invalid-credential': 'Wrong username or password.',
+    'auth/wrong-password': 'Wrong username or password.',
+    'auth/user-not-found': 'Wrong username or password.',
+    'auth/invalid-email': 'That username has characters that aren’t allowed.',
+    'auth/email-already-in-use': 'That username is taken.',
+    'auth/weak-password': 'Passwords need at least 6 characters.',
+    'auth/too-many-requests': 'Too many attempts. Wait a minute and try again.',
+    'auth/network-request-failed': 'Can’t reach the server. Check your connection.',
+    'auth/operation-not-allowed': 'Accounts aren’t switched on yet: enable Email/Password sign-in in Firebase.',
+    'auth/requires-recent-login': 'Please sign out and back in, then try again.',
+    'permission-denied': 'Permission denied. If you just set up Firebase, check that the rules are published.',
+    'unavailable': 'Can’t reach the database. Check your connection.',
+  };
+  return map[code] || map[code.replace(/^firestore\//, '')] || (err?.message ? `Something went wrong (${code || err.message}).` : 'Something went wrong.');
 }
 
-window.addEventListener('hashchange', router);
-window.addEventListener('DOMContentLoaded', router);
+// ---------------------------------------------------------------- state
+const S = {
+  user: null, username: '', isAdmin: false,
+  pages: [],             // [{id, title, folder, order, hidden, n, legacyKeys, updatedAt}]
+  htmlCache: new Map(),  // id -> {stamp, html}
+  frame: null,           // the open page: {pageId, token, el, savedJSON, rev, n, pending, pendingJSON, saving, timer}
+  route: '',
+};
+let auth, db;
+let loginNotice = '';
 
-// ── FETCH PROJECTS ─────────────────────────────────────────────────────────────
-async function fetchProjects() {
-  const res = await fetch('projects.json?v=' + Date.now());
-  if (!res.ok) throw new Error('Could not load projects.json');
-  return res.json();
+// ---------------------------------------------------------------- boot
+function configured() {
+  return firebaseConfig && firebaseConfig.apiKey && !String(firebaseConfig.apiKey).startsWith('PASTE');
+}
+if (!configured()) {
+  show('#setup');
+} else {
+  const app = initializeApp(firebaseConfig);
+  auth = getAuth(app);
+  db = getFirestore(app);
+  wireLogin();
+  wireApp();
+  onAuthStateChanged(auth, user => { onAuth(user).catch(err => fatal(err)); });
 }
 
-// ── HOME ───────────────────────────────────────────────────────────────────────
-async function renderHome() {
-  app.innerHTML = `
-    <section class="hero animate-in">
-      <p class="hero-eyebrow">A lab for code, tools & demos</p>
-      <h1 class="hero-title">
-        SHID<span class="accent-r">N</span>E<span class="accent-b">R</span>
-      </h1>
-      <p class="hero-sub">Experimental projects built in the margins of the wilderness.</p>
-      <div class="hero-badge">Open&nbsp;Lab ✦ Live&nbsp;Demos</div>
-    </section>
-    <p class="section-label">All projects</p>
-    <div class="project-grid" id="grid">
-      <div class="loading">Loading projects…</div>
-    </div>
-  `;
-
-  const grid = document.getElementById('grid');
-
-  try {
-    const projects = await fetchProjects();
-
-    if (!projects.length) {
-      grid.innerHTML = `
-        <div class="empty-state">
-          <p>No projects yet — check back soon.</p>
-        </div>`;
-      return;
-    }
-
-    grid.innerHTML = projects.map((p, i) => `
-      <a class="card" href="#/project/${p.slug}"
-         style="--card-accent: ${ACCENTS[i % ACCENTS.length]}">
-        <div class="card-header">
-          <span class="card-num">${String(i + 1).padStart(2, '0')}</span>
-          <span class="card-arrow">↗</span>
-        </div>
-        <h2 class="card-title">${p.title}</h2>
-        <p class="card-desc">${p.description}</p>
-        <div class="card-footer">
-          ${p.tags.map(t => `<span class="card-tag">${t}</span>`).join('')}
-        </div>
-      </a>
-    `).join('');
-
-  } catch (err) {
-    grid.innerHTML = `
-      <div class="empty-state">
-        <p>Could not load projects. Check that projects.json exists.</p>
-      </div>`;
-    console.error(err);
-  }
+function fatal(err) {
+  console.error(err);
+  show('#login');
+  setLoginError(friendlyError(err));
 }
 
-// ── PROJECT PAGE ───────────────────────────────────────────────────────────────
-async function renderProject(slug) {
-  app.innerHTML = `<div class="loading">Loading…</div>`;
-
-  let projects;
-  try {
-    projects = await fetchProjects();
-  } catch {
-    renderNotFound();
+async function onAuth(user) {
+  S.user = user;
+  closeFrame(true);
+  if (!user) {
+    S.pages = []; show('#login'); setMode('signin');
+    if (loginNotice) { setLoginError(loginNotice); loginNotice = ''; }
     return;
   }
-
-  const project = projects.find(p => p.slug === slug);
-  if (!project) { renderNotFound(); return; }
-
-  const tagsHtml = project.tags
-    .map(t => `<span class="card-tag">${t}</span>`)
-    .join('');
-
-  const embedHtml = project.embed_url
-    ? `<iframe class="project-embed" src="${project.embed_url}" title="${project.title}" frameborder="0" allowfullscreen></iframe>`
-    : `<div class="project-embed" style="display:flex;align-items:center;justify-content:center;color:#6b6456;font-size:12px;letter-spacing:0.1em;text-transform:uppercase;">No demo available</div>`;
-
-  app.innerHTML = `
-    <div class="project-page animate-in">
-      <a class="project-back" href="#/">← All projects</a>
-      <header class="project-header">
-        <h1 class="project-page-title">${project.title}</h1>
-        <div class="project-meta">
-          ${project.date ? `<div class="meta-item"><span class="meta-label">Date</span><span class="meta-value">${project.date}</span></div>` : ''}
-          ${project.status ? `<div class="meta-item"><span class="meta-label">Status</span><span class="meta-value">${project.status}</span></div>` : ''}
-        </div>
-        <div class="project-tags">${tagsHtml}</div>
-      </header>
-      ${embedHtml}
-      ${project.long_description ? `<p class="project-description">${project.long_description}</p>` : ''}
-    </div>
-  `;
+  S.username = usernameOf(user);
+  S.isAdmin = S.username === ADMIN_USERNAME;
+  const ok = await ensureProfile(user);
+  if (!ok) return;
+  await loadPages();
+  show('#app');
+  $('#nav-account').textContent = S.username;
+  $('#nav-admin').hidden = !S.isAdmin;
+  renderTree();
+  route();
 }
 
-// ── ABOUT ──────────────────────────────────────────────────────────────────────
-function renderAbout() {
-  app.innerHTML = `
-    <div class="about-page animate-in">
-      <h1 class="about-title">ABOUT<br>THIS LAB</h1>
-      <div class="about-body">
-        <p>Shidner is a personal sketchbook for code — <span class="about-accent">a place to build, break, and share experiments</span> without the overhead of a polished product.</p>
-        <p>Projects here are Claude-powered tools, interactive demos, and utilities built in McCarthy, Alaska, where the winters are long and the side projects are plentiful.</p>
-        <p>Nothing here is meant to be finished. Everything here is meant to be useful.</p>
-      </div>
-    </div>
-  `;
+async function ensureProfile(user) {
+  const ref = doc(db, 'users', user.uid);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) {
+    await setDoc(ref, { username: S.username, status: 'active', createdAt: serverTimestamp(), lastSeen: serverTimestamp() });
+    return true;
+  }
+  if (snap.data().status !== 'active') {
+    loginNotice = 'This account has been deleted.';
+    await signOut(auth);
+    return false;
+  }
+  updateDoc(ref, { lastSeen: serverTimestamp() }).catch(() => {});
+  return true;
 }
 
-// ── 404 ────────────────────────────────────────────────────────────────────────
-function renderNotFound() {
-  app.innerHTML = `
-    <div class="not-found animate-in">
-      <h2>404</h2>
-      <p>Nothing here. <a href="#/">Back to projects →</a></p>
+// ---------------------------------------------------------------- login
+let mode = 'signin';
+function setMode(m) {
+  mode = m;
+  const up = m === 'signup';
+  $('#tab-signin').setAttribute('aria-selected', String(!up));
+  $('#tab-signup').setAttribute('aria-selected', String(up));
+  $('#confirm-wrap').hidden = !up;
+  $('#signup-hint').hidden = !up;
+  $('#login-pass').autocomplete = up ? 'new-password' : 'current-password';
+  $('#login-submit').textContent = up ? 'Create account' : 'Sign in';
+  setLoginError('');
+}
+function setLoginError(msg) {
+  const e = $('#login-error');
+  e.textContent = msg || ''; e.hidden = !msg;
+}
+function wireLogin() {
+  $('#tab-signin').addEventListener('click', () => setMode('signin'));
+  $('#tab-signup').addEventListener('click', () => setMode('signup'));
+  $('#login-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const username = $('#login-user').value.trim().toLowerCase();
+    const pass = $('#login-pass').value;
+    if (!username || !pass) return setLoginError('Enter a username and password.');
+    const btn = $('#login-submit');
+    try {
+      if (mode === 'signup') {
+        if (!USERNAME_RE.test(username)) return setLoginError('Usernames use 3–24 lowercase letters, numbers, hyphens or underscores, starting with a letter or number.');
+        if (pass.length < 6) return setLoginError('Passwords need at least 6 characters.');
+        if (pass !== $('#login-pass2').value) return setLoginError('The two passwords don’t match.');
+        btn.disabled = true;
+        await createUserWithEmailAndPassword(auth, emailFor(username), pass);
+      } else {
+        btn.disabled = true;
+        await signInWithEmailAndPassword(auth, emailFor(username), pass);
+      }
+      $('#login-pass').value = ''; $('#login-pass2').value = '';
+    } catch (err) {
+      setLoginError(friendlyError(err));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+// ---------------------------------------------------------------- app chrome
+function wireApp() {
+  $('#signout').addEventListener('click', async () => {
+    await flushSave();
+    await signOut(auth);
+    location.hash = '#/';
+  });
+  $('#menu-btn').addEventListener('click', () => setNav(!$('#app').classList.contains('nav-open')));
+  $('#scrim').addEventListener('click', () => setNav(false));
+  $('#filter').addEventListener('input', () => renderTree());
+  $('#tree').addEventListener('click', e => {
+    const btn = e.target.closest('.folder > button');
+    if (btn) {
+      const li = btn.parentElement;
+      const open = li.getAttribute('aria-expanded') !== 'true';
+      li.setAttribute('aria-expanded', String(open));
+      btn.setAttribute('aria-expanded', String(open));
+      const collapsed = new Set(lsGet('shidner:collapsed', []));
+      open ? collapsed.delete(li.dataset.path) : collapsed.add(li.dataset.path);
+      lsSet('shidner:collapsed', [...collapsed]);
+      return;
+    }
+    if (e.target.closest('a')) setNav(false);
+  });
+  window.addEventListener('hashchange', route);
+  window.addEventListener('message', onFrameMessage);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushSave();
+    else checkRemote();
+  });
+  window.addEventListener('focus', checkRemote);
+  window.addEventListener('beforeunload', e => {
+    const f = S.frame;
+    if (f && (f.pending || f.saving)) { flushSave(); e.preventDefault(); e.returnValue = ''; }
+  });
+}
+function setNav(open) {
+  $('#app').classList.toggle('nav-open', open);
+  $('#menu-btn').setAttribute('aria-expanded', String(open));
+  $('#scrim').hidden = !open;
+}
+function setSync(state, text) {
+  const el = $('#sync');
+  el.dataset.state = state;
+  el.textContent = text || '';
+}
+
+// ---------------------------------------------------------------- pages registry
+async function loadPages() {
+  const col = collection(db, 'pages');
+  const snap = await getDocs(S.isAdmin ? col : query(col, where('hidden', '==', false)));
+  S.pages = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  sortPages();
+}
+function sortPages() {
+  S.pages.sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || String(a.title).localeCompare(String(b.title)));
+}
+const pageById = id => S.pages.find(p => p.id === id);
+const folderParts = p => String(p.folder || '').split('/').map(s => s.trim()).filter(Boolean);
+
+function buildTree(pages) {
+  const root = { name: '', path: '', folders: new Map(), pages: [], min: Infinity };
+  for (const p of pages) {
+    let node = root;
+    node.min = Math.min(node.min, p.order ?? 999);
+    let path = '';
+    for (const part of folderParts(p)) {
+      path = path ? `${path}/${part}` : part;
+      if (!node.folders.has(part)) node.folders.set(part, { name: part, path, folders: new Map(), pages: [], min: Infinity });
+      node = node.folders.get(part);
+      node.min = Math.min(node.min, p.order ?? 999);
+    }
+    node.pages.push(p);
+  }
+  return root;
+}
+function countPages(node) {
+  let n = node.pages.length;
+  for (const f of node.folders.values()) n += countPages(f);
+  return n;
+}
+// Folders and pages share one ordering: each folder sorts by its lowest page order.
+function entries(node) {
+  const items = [
+    ...[...node.folders.values()].map(f => ({ kind: 'folder', order: f.min, title: f.name, node: f })),
+    ...node.pages.map(p => ({ kind: 'page', order: p.order ?? 999, title: p.title, page: p })),
+  ];
+  return items.sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
+}
+
+const CARET = '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 3l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>';
+function renderTree() {
+  const q = $('#filter').value.trim().toLowerCase();
+  const pages = q ? S.pages.filter(p => `${p.title} ${p.folder || ''}`.toLowerCase().includes(q)) : S.pages;
+  const collapsed = new Set(lsGet('shidner:collapsed', []));
+  const current = S.route.startsWith('#/p/') ? decodeURIComponent(S.route.slice(4)) : '';
+  const renderNode = node => '<ul>' + entries(node).map(e => {
+    if (e.kind === 'folder') {
+      const open = q ? true : !collapsed.has(e.node.path);
+      return `<li class="folder" data-path="${esc(e.node.path)}" aria-expanded="${open}">`
+        + `<button type="button" aria-expanded="${open}">${CARET}<span>${esc(e.node.name)}</span><span class="count">${countPages(e.node)}</span></button>`
+        + renderNode(e.node) + '</li>';
+    }
+    const p = e.page;
+    return `<li><a href="#/p/${encodeURIComponent(p.id)}" class="${p.hidden ? 'is-hidden' : ''}"${p.id === current ? ' aria-current="page"' : ''}>`
+      + `<span>${esc(p.title)}</span>${p.hidden ? '<span class="tag">hidden</span>' : ''}</a></li>`;
+  }).join('') + '</ul>';
+  $('#tree').innerHTML = pages.length ? renderNode(buildTree(pages))
+    : `<p class="empty">${q ? 'No pages match.' : (S.isAdmin ? 'No pages yet. Add some in Admin.' : 'No pages yet.')}</p>`;
+}
+
+// ---------------------------------------------------------------- routing
+async function route() {
+  if (!S.user) return;
+  const h = location.hash || '#/';
+  S.route = h;
+  for (const v of ['home', 'page', 'admin', 'account']) $('#view-' + v).hidden = true;
+  $('#nav-admin').removeAttribute('aria-current');
+  $('#nav-account').removeAttribute('aria-current');
+  renderTree();
+  if (h.startsWith('#/p/')) {
+    const id = decodeURIComponent(h.slice(4));
+    $('#view-page').hidden = false;
+    await openPage(id);
+    return;
+  }
+  await closeFrame();
+  setSync('idle', '');
+  if (h === '#/admin' && S.isAdmin) {
+    $('#crumb').textContent = 'Admin';
+    $('#nav-admin').setAttribute('aria-current', 'page');
+    $('#view-admin').hidden = false;
+    renderAdmin();
+  } else if (h === '#/account') {
+    $('#crumb').textContent = 'Account';
+    $('#nav-account').setAttribute('aria-current', 'page');
+    $('#view-account').hidden = false;
+    renderAccount();
+  } else {
+    $('#crumb').textContent = '';
+    $('#view-home').hidden = false;
+    renderHome();
+  }
+}
+
+function renderHome() {
+  const tops = entries(buildTree(S.pages));
+  const loose = tops.filter(e => e.kind === 'page').map(e => e.page);
+  const groups = tops.filter(e => e.kind === 'folder').map(e => ({ name: e.node.name, pages: flatten(e.node) }));
+  if (loose.length) groups.unshift({ name: 'Pages', pages: loose });
+  const tile = p => {
+    const sub = folderParts(p).slice(1).join(' / ');
+    const label = [sub, p.hidden ? 'hidden' : ''].filter(Boolean).join(' · ');
+    return `<a class="tile" href="#/p/${encodeURIComponent(p.id)}"><strong>${esc(p.title)}</strong>${label ? `<span>${esc(label)}</span>` : ''}</a>`;
+  };
+  $('#view-home').innerHTML = `<div class="hero"><h1>Welcome, ${esc(S.username)}</h1><p>${S.pages.length} page${S.pages.length === 1 ? '' : 's'} in the lab.</p></div>`
+    + groups.map(g => `<section class="group"><h2>${esc(g.name)}</h2><div class="cards">${g.pages.map(tile).join('')}</div></section>`).join('')
+    + (S.pages.length ? '' : `<p class="group">${S.isAdmin ? 'Nothing here yet. Open <a href="#/admin">Admin</a> to import your pages.' : 'Nothing here yet.'}</p>`);
+}
+function flatten(node) {
+  const out = [];
+  for (const e of entries(node)) e.kind === 'page' ? out.push(e.page) : out.push(...flatten(e.node));
+  return out;
+}
+
+// ---------------------------------------------------------------- page HTML
+async function loadPageHtml(page) {
+  const stamp = `${page.updatedAt?.seconds ?? ''}:${page.n ?? ''}`;
+  const hit = S.htmlCache.get(page.id);
+  if (hit && hit.stamp === stamp) return hit.html;
+  const snap = await getDocs(collection(db, 'pages', page.id, 'chunks'));
+  const parts = snap.docs.map(d => ({ i: Number(d.id), html: d.data().html || '' })).sort((a, b) => a.i - b.i);
+  const n = page.n ?? parts.length;
+  const html = parts.filter(p => p.i < n).map(p => p.html).join('');
+  S.htmlCache.set(page.id, { stamp, html });
+  return html;
+}
+
+// ---------------------------------------------------------------- saved data (per user, per page)
+const dataRef = (pageId, i = 0) => doc(db, 'users', S.user.uid, 'pageData', i ? `${pageId}~${i}` : pageId);
+
+async function loadUserData(pageId) {
+  const meta = await getDoc(dataRef(pageId));
+  if (!meta.exists()) return { exists: false, items: {}, rev: null, n: 0 };
+  const m = meta.data();
+  const n = Math.max(1, m.n || 1);
+  const rest = await Promise.all(Array.from({ length: n - 1 }, (_, k) => getDoc(dataRef(pageId, k + 1))));
+  const json = [m.c0 || '', ...rest.map(s => (s.exists() ? s.data().c || '' : ''))].join('');
+  let items = {};
+  try { items = JSON.parse(json || '{}') || {}; } catch { items = {}; }
+  return { exists: true, items, rev: m.rev || null, n };
+}
+
+async function saveUserData(pageId, json, prevN) {
+  const parts = chunk(json);
+  if (parts.length > MAX_DATA_CHUNKS) throw Object.assign(new Error('too large'), { code: 'too-large' });
+  const rev = `${Date.now().toString(36)}-${CLIENT}`;
+  const batch = writeBatch(db);
+  batch.set(dataRef(pageId), { n: parts.length, c0: parts[0], rev, updatedAt: serverTimestamp() });
+  for (let i = 1; i < parts.length; i++) batch.set(dataRef(pageId, i), { c: parts[i] });
+  for (let i = parts.length; i < prevN; i++) batch.delete(dataRef(pageId, i));
+  await batch.commit();
+  return { rev, n: parts.length };
+}
+
+// ---------------------------------------------------------------- the page frame
+// Pages run in a sandboxed iframe with no access to this site's login. Their localStorage is
+// replaced by an in-memory copy of the user's saved data; every change is posted back here and
+// written to Firestore, so it follows the user to any browser.
+function shimScript(token, items, parentOrigin) {
+  const data = JSON.stringify(items).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  return `<script>(function(){
+var TOKEN=${JSON.stringify(token)},PARENT=${JSON.stringify(parentOrigin)},data=${data},timer=null;
+var own=function(k){return Object.prototype.hasOwnProperty.call(data,k);};
+function send(){clearTimeout(timer);timer=null;try{parent.postMessage({shidner:TOKEN,type:'set',items:data},PARENT);}catch(e){}}
+function soon(){clearTimeout(timer);timer=setTimeout(send,250);}
+var api={
+getItem:function(k){k=String(k);return own(k)?data[k]:null;},
+setItem:function(k,v){k=String(k);v=String(v);if(data[k]===v)return;data[k]=v;soon();},
+removeItem:function(k){k=String(k);if(!own(k))return;delete data[k];soon();},
+clear:function(){data={};soon();},
+key:function(i){var ks=Object.keys(data);return i>=0&&i<ks.length?ks[i]:null;}};
+var store=new Proxy(api,{
+get:function(t,p){if(p==='length')return Object.keys(data).length;if(typeof p!=='string'||p in t)return t[p];return own(p)?data[p]:undefined;},
+set:function(t,p,v){if(typeof p==='string')api.setItem(p,v);return true;},
+deleteProperty:function(t,p){api.removeItem(p);return true;},
+has:function(t,p){return p in t||own(p);},
+ownKeys:function(){return Object.keys(data);},
+getOwnPropertyDescriptor:function(t,p){if(own(p))return{value:data[p],writable:true,enumerable:true,configurable:true};}});
+var mem={},sess={getItem:function(k){return Object.prototype.hasOwnProperty.call(mem,k)?mem[k]:null;},setItem:function(k,v){mem[String(k)]=String(v);},removeItem:function(k){delete mem[k];},clear:function(){mem={};},key:function(i){return Object.keys(mem)[i]||null;},get length(){return Object.keys(mem).length;}};
+try{Object.defineProperty(window,'localStorage',{value:store,configurable:true});}catch(e){}
+try{Object.defineProperty(window,'sessionStorage',{value:sess,configurable:true});}catch(e){}
+window.addEventListener('pagehide',function(){if(timer)send();});
+document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a||a.target)return;var h=a.getAttribute('href')||'';if(/^(https?:|mailto:|tel:)/i.test(h)){a.target='_blank';a.rel='noopener';}},true);
+})();<\/script>`;
+}
+function injectShim(html, shim) {
+  const head = /<head[^>]*>/i.exec(html);
+  if (head) return html.slice(0, head.index + head[0].length) + shim + html.slice(head.index + head[0].length);
+  const root = /<html[^>]*>/i.exec(html);
+  if (root) return html.slice(0, root.index + root[0].length) + '<head>' + shim + '</head>' + html.slice(root.index + root[0].length);
+  return shim + html;
+}
+
+function pageStatus(title, text) {
+  const el = $('#page-status');
+  el.innerHTML = `<h2>${esc(title)}</h2>${text ? `<p>${esc(text)}</p>` : ''}`;
+  el.hidden = false;
+}
+
+let openSeq = 0;
+async function openPage(id, opts = {}) {
+  const seq = ++openSeq;
+  const page = pageById(id);
+  $('#crumb').textContent = page ? [...folderParts(page), page.title].join(' / ') : '';
+  if (!opts.reload) await closeFrame();
+  if (!page) { pageStatus('Page not found', 'It may have been removed or hidden.'); setSync('idle', ''); return; }
+  if (!opts.reload) { pageStatus('Loading…'); setSync('idle', ''); }
+  try {
+    const [html, data] = await Promise.all([loadPageHtml(page), loadUserData(id)]);
+    if (seq !== openSeq) return;
+    let items = data.items;
+    let migrated = false;
+    if (!data.exists && Array.isArray(page.legacyKeys)) {
+      // One-time import of data the old site kept in this browser's own storage.
+      for (const k of page.legacyKeys) {
+        try { const v = localStorage.getItem(k); if (v != null) { items[k] = v; migrated = true; } } catch {}
+      }
+    }
+    mountFrame(page, html, items, data);
+    if (migrated) {
+      S.frame.pending = items; S.frame.pendingJSON = JSON.stringify(items);
+      await doSave();
+      toast('Imported your saved data from this browser.');
+    }
+  } catch (err) {
+    if (seq !== openSeq) return;
+    console.error(err);
+    pageStatus('Couldn’t open this page', friendlyError(err));
+    setSync('error', 'Not loaded');
+  }
+}
+
+function mountFrame(page, html, items, data) {
+  const token = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2)) + CLIENT;
+  const el = document.createElement('iframe');
+  el.title = page.title;
+  el.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads');
+  el.setAttribute('allow', 'clipboard-write; fullscreen');
+  el.srcdoc = injectShim(html, shimScript(token, items, location.origin));
+  const host = $('#frame-host');
+  host.replaceChildren(el);
+  $('#page-status').hidden = true;
+  S.frame = {
+    pageId: page.id, token, el, savedJSON: JSON.stringify(items), rev: data.rev, n: data.n,
+    pending: null, pendingJSON: null, saving: false, timer: null, again: false,
+  };
+  setSync('saved', data.exists ? 'Saved' : 'Synced');
+}
+
+async function closeFrame(silent) {
+  if (S.frame) {
+    if (!silent) await flushSave();
+    clearTimeout(S.frame.timer);
+    S.frame = null;
+  }
+  $('#frame-host').replaceChildren();
+}
+
+function onFrameMessage(e) {
+  const f = S.frame;
+  if (!f || e.source !== f.el.contentWindow) return;
+  const d = e.data;
+  if (!d || d.shidner !== f.token || d.type !== 'set' || typeof d.items !== 'object') return;
+  const json = JSON.stringify(d.items);
+  if (json === (f.pendingJSON ?? f.savedJSON)) return;
+  f.pending = d.items; f.pendingJSON = json;
+  setSync('pending', 'Unsaved');
+  clearTimeout(f.timer);
+  f.timer = setTimeout(doSave, 700);
+}
+
+async function doSave() {
+  const f = S.frame;
+  if (!f || !f.pending) return;
+  if (f.saving) { f.again = true; return f.saving; }
+  clearTimeout(f.timer);
+  const json = f.pendingJSON, pageId = f.pageId;
+  f.pending = null; f.pendingJSON = null;
+  setSync('saving', 'Saving…');
+  f.saving = (async () => {
+    try {
+      const res = await saveUserData(pageId, json, f.n || 0);
+      f.savedJSON = json; f.rev = res.rev; f.n = res.n;
+      if (S.frame === f && !f.pending) setSync('saved', 'Saved');
+    } catch (err) {
+      console.error(err);
+      if (err.code === 'too-large') {
+        setSync('error', 'Too large to save');
+        toast('This page’s data is too large to save to your account.', 5000);
+      } else if (S.frame === f) {
+        if (!f.pending) { f.pending = JSON.parse(json); f.pendingJSON = json; }
+        setSync('error', 'Offline · retrying');
+        f.timer = setTimeout(doSave, 5000);
+      }
+    }
+  })();
+  await f.saving;
+  f.saving = false;
+  if (f.again) { f.again = false; await doSave(); }
+}
+async function flushSave() {
+  const f = S.frame;
+  if (!f) return;
+  if (f.saving) await f.saving;
+  if (f.pending) await doSave();
+}
+
+// When the tab comes back into view, pick up changes made in another browser.
+let lastCheck = 0;
+async function checkRemote() {
+  const f = S.frame;
+  if (!f || f.pending || f.saving || Date.now() - lastCheck < 3000) return;
+  lastCheck = Date.now();
+  try {
+    const snap = await getDoc(dataRef(f.pageId));
+    if (S.frame !== f || f.pending || f.saving) return;
+    const rev = snap.exists() ? snap.data().rev : null;
+    if (rev && rev !== f.rev) {
+      await openPage(f.pageId, { reload: true });
+      toast('Updated with changes from another browser.');
+    }
+  } catch {}
+}
+
+// ---------------------------------------------------------------- account
+function renderAccount() {
+  $('#view-account').innerHTML = `<div class="panel"><h1>Account</h1>
+    <p class="note">Signed in as <strong>${esc(S.username)}</strong>${S.isAdmin ? ' (admin)' : ''}.</p>
+    <form id="pw-form" class="account-card" novalidate>
+      <h2 style="font:400 1.4rem/1 var(--display);letter-spacing:.05em;margin:0 0 14px">Change password</h2>
+      <label class="field"><span>Current password</span><input id="pw-old" type="password" autocomplete="current-password"></label>
+      <label class="field"><span>New password</span><input id="pw-new" type="password" autocomplete="new-password"></label>
+      <label class="field"><span>Confirm new password</span><input id="pw-new2" type="password" autocomplete="new-password"></label>
+      <p id="pw-error" class="error" role="alert" hidden></p>
+      <button class="btn primary" type="submit">Update password</button>
+    </form></div>`;
+  $('#pw-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const err = $('#pw-error');
+    const fail = m => { err.textContent = m; err.hidden = false; };
+    err.hidden = true;
+    const oldPw = $('#pw-old').value, pw = $('#pw-new').value;
+    if (pw.length < 6) return fail('Passwords need at least 6 characters.');
+    if (pw !== $('#pw-new2').value) return fail('The two new passwords don’t match.');
+    try {
+      await reauthenticateWithCredential(S.user, EmailAuthProvider.credential(S.user.email, oldPw));
+      await updatePassword(S.user, pw);
+      e.target.reset();
+      toast('Password updated.');
+    } catch (ex) { fail(friendlyError(ex)); }
+  });
+}
+
+// ---------------------------------------------------------------- admin
+async function renderAdmin() {
+  const v = $('#view-admin');
+  v.innerHTML = `
+  <div class="panel">
+    <h1>Admin</h1>
+    <p class="note">Pages live in the database, not in the GitHub repo, so hidden pages stay private. Every signed-in user sees visible pages; hidden pages are only shown to you.</p>
+  </div>
+  <div class="panel">
+    <h2>Pages</h2>
+    <div class="toolbar">
+      <label class="btn">Import bundle<input id="import-bundle" type="file" accept=".json,application/json"></label>
+      <button id="export-bundle" class="btn" type="button">Export all pages</button>
     </div>
-  `;
+    <form id="add-form" class="addform" novalidate>
+      <label class="field"><span>New page: HTML file</span><input id="add-file" type="file" accept=".html,.htm,text/html"></label>
+      <label class="field"><span>Title</span><input id="add-title" placeholder="From the file’s title"></label>
+      <label class="field"><span>Folder</span><input id="add-folder" placeholder="e.g. Tools" list="folder-list"></label>
+      <button class="btn primary" type="submit">Add page</button>
+    </form>
+    <datalist id="folder-list"></datalist>
+    <div class="table-wrap"><table class="grid" id="pages-table"></table></div>
+  </div>
+  <div class="panel">
+    <h2>Users</h2>
+    <p class="note">Deleting an account signs that person out for good and erases their saved data. The username stays reserved; to remove the login itself, delete it under Authentication in the Firebase console.</p>
+    <div class="table-wrap"><table class="grid" id="users-table"><tbody><tr><td class="muted">Loading…</td></tr></tbody></table></div>
+  </div>`;
+  renderPagesTable();
+  wireAdmin();
+  renderUsersTable();
+}
+
+function renderPagesTable() {
+  const folders = [...new Set(S.pages.map(p => p.folder).filter(Boolean))].sort();
+  $('#folder-list').innerHTML = folders.map(f => `<option value="${esc(f)}">`).join('');
+  const rows = S.pages.map(p => `<tr data-id="${esc(p.id)}">
+      <td><input type="text" data-field="title" value="${esc(p.title)}" aria-label="Title"></td>
+      <td><input type="text" data-field="folder" value="${esc(p.folder || '')}" list="folder-list" aria-label="Folder"></td>
+      <td><input type="number" data-field="order" value="${esc(p.order ?? '')}" aria-label="Order"></td>
+      <td><input type="checkbox" data-field="visible" aria-label="Visible to users" ${p.hidden ? '' : 'checked'}></td>
+      <td class="muted">${p.size ? Math.round(p.size / 1024) + ' KB' : ''}</td>
+      <td><div class="actions">
+        <a class="btn small" href="#/p/${encodeURIComponent(p.id)}">Open</a>
+        <label class="btn small">Replace<input type="file" data-act="replace" accept=".html,.htm,text/html"></label>
+        <button class="btn small" type="button" data-act="download">Download</button>
+        <button class="btn small danger" type="button" data-act="delete">Delete</button>
+      </div></td></tr>`).join('');
+  $('#pages-table').innerHTML = `<thead><tr><th>Title</th><th>Folder</th><th>Order</th><th>Visible</th><th>Size</th><th></th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="6" class="muted">No pages yet. Import the bundle or add an HTML file.</td></tr>'}</tbody>`;
+}
+
+function wireAdmin() {
+  const table = $('#pages-table');
+  table.addEventListener('change', async e => {
+    const tr = e.target.closest('tr[data-id]');
+    if (!tr) return;
+    const page = pageById(tr.dataset.id);
+    const field = e.target.dataset.field;
+    try {
+      if (e.target.dataset.act === 'replace') {
+        const file = e.target.files[0];
+        e.target.value = '';
+        if (!file) return;
+        await savePage({ ...page }, await file.text());
+        toast(`Replaced ${page.title}.`);
+      } else if (field) {
+        const patch = {};
+        if (field === 'title') { const t = e.target.value.trim(); if (!t) { e.target.value = page.title; return; } patch.title = t; }
+        if (field === 'folder') patch.folder = e.target.value.split('/').map(s => s.trim()).filter(Boolean).join('/');
+        if (field === 'order') patch.order = Number(e.target.value) || 0;
+        if (field === 'visible') patch.hidden = !e.target.checked;
+        patch.metaUpdatedAt = serverTimestamp();
+        await updateDoc(doc(db, 'pages', page.id), patch);
+        Object.assign(page, patch);
+        sortPages(); renderTree();
+        toast('Saved.');
+      }
+    } catch (err) { toast(friendlyError(err), 5000); }
+  });
+  table.addEventListener('click', async e => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const page = pageById(btn.closest('tr').dataset.id);
+    try {
+      if (btn.dataset.act === 'download') {
+        download(`${page.id}.html`, await loadPageHtml(page), 'text/html');
+      } else if (btn.dataset.act === 'delete') {
+        if (!confirm(`Delete “${page.title}”? This removes the page for everyone.`)) return;
+        await deletePage(page);
+        toast(`Deleted ${page.title}.`);
+      }
+    } catch (err) { toast(friendlyError(err), 5000); }
+  });
+
+  $('#add-file').addEventListener('change', async e => {
+    const file = e.target.files[0];
+    if (!file || $('#add-title').value) return;
+    const m = /<title[^>]*>([^<]*)<\/title>/i.exec(await file.text());
+    $('#add-title').value = (m ? m[1].trim() : '') || file.name.replace(/\.html?$/i, '');
+  });
+  $('#add-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const file = $('#add-file').files[0];
+    if (!file) return toast('Choose an HTML file first.');
+    const title = $('#add-title').value.trim() || file.name.replace(/\.html?$/i, '');
+    let id = slugify(title), n = 2;
+    while (pageById(id)) id = `${slugify(title)}-${n++}`;
+    const folder = $('#add-folder').value.split('/').map(s => s.trim()).filter(Boolean).join('/');
+    const order = Math.max(0, ...S.pages.map(p => p.order || 0)) + 10;
+    try {
+      await savePage({ id, title, folder, order, hidden: false }, await file.text());
+      e.target.reset();
+      toast(`Added ${title}.`);
+    } catch (err) { toast(friendlyError(err), 5000); }
+  });
+
+  $('#import-bundle').addEventListener('change', async e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    let bundle;
+    try { bundle = JSON.parse(await file.text()); } catch { return toast('That file isn’t a page bundle.'); }
+    const list = Array.isArray(bundle?.pages) ? bundle.pages.filter(p => p && p.id && p.title && typeof p.html === 'string') : [];
+    if (!list.length) return toast('That file has no pages in it.');
+    const clash = list.filter(p => pageById(p.id)).length;
+    if (!confirm(`Import ${list.length} page${list.length === 1 ? '' : 's'}?${clash ? ` ${clash} already exist and will be replaced.` : ''}`)) return;
+    let done = 0;
+    try {
+      for (const p of list) {
+        toast(`Importing ${++done} of ${list.length}…`, 60000);
+        const meta = { id: slugify(p.id), title: String(p.title), folder: String(p.folder || ''), order: Number(p.order) || 0, hidden: !!p.hidden };
+        if (Array.isArray(p.legacyKeys)) meta.legacyKeys = p.legacyKeys.map(String);
+        await savePage(meta, p.html);
+      }
+      toast(`Imported ${list.length} pages.`);
+    } catch (err) { toast(`Stopped after ${done - 1} pages: ${friendlyError(err)}`, 6000); }
+  });
+
+  $('#export-bundle').addEventListener('click', async () => {
+    try {
+      toast('Collecting pages…', 60000);
+      const pages = [];
+      for (const p of S.pages) {
+        const entry = { id: p.id, title: p.title, folder: p.folder || '', order: p.order ?? 0, hidden: !!p.hidden, html: await loadPageHtml(p) };
+        if (p.legacyKeys) entry.legacyKeys = p.legacyKeys;
+        pages.push(entry);
+      }
+      download(`shidner-pages-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ format: 'shidner-pages', version: 1, pages }), 'application/json');
+      toast(`Exported ${pages.length} pages.`);
+    } catch (err) { toast(friendlyError(err), 5000); }
+  });
+}
+
+async function savePage(meta, html) {
+  const parts = chunk(html);
+  const prev = pageById(meta.id);
+  const prevN = prev?.n || 0;
+  const batch = writeBatch(db);
+  const record = {
+    title: meta.title, folder: meta.folder || '', order: meta.order ?? 0, hidden: !!meta.hidden,
+    n: parts.length, size: html.length, updatedAt: serverTimestamp(),
+  };
+  if (meta.legacyKeys) record.legacyKeys = meta.legacyKeys;
+  batch.set(doc(db, 'pages', meta.id), record);
+  parts.forEach((h, i) => batch.set(doc(db, 'pages', meta.id, 'chunks', String(i)), { html: h }));
+  for (let i = parts.length; i < prevN; i++) batch.delete(doc(db, 'pages', meta.id, 'chunks', String(i)));
+  await batch.commit();
+  const fresh = await getDoc(doc(db, 'pages', meta.id));
+  const page = { id: meta.id, ...fresh.data() };
+  S.pages = S.pages.filter(p => p.id !== meta.id).concat(page);
+  S.htmlCache.set(meta.id, { stamp: `${page.updatedAt?.seconds ?? ''}:${page.n ?? ''}`, html });
+  sortPages(); renderTree();
+  if (!$('#view-admin').hidden) renderPagesTable();
+}
+
+async function deletePage(page) {
+  const batch = writeBatch(db);
+  for (let i = 0; i < Math.max(1, page.n || 1); i++) batch.delete(doc(db, 'pages', page.id, 'chunks', String(i)));
+  batch.delete(doc(db, 'pages', page.id));
+  await batch.commit();
+  S.pages = S.pages.filter(p => p.id !== page.id);
+  S.htmlCache.delete(page.id);
+  renderTree(); renderPagesTable();
+}
+
+async function renderUsersTable() {
+  const table = $('#users-table');
+  try {
+    const snap = await getDocs(collection(db, 'users'));
+    const users = snap.docs.map(d => ({ uid: d.id, ...d.data() }))
+      .sort((a, b) => (a.status === 'deleted') - (b.status === 'deleted') || String(a.username).localeCompare(String(b.username)));
+    table.innerHTML = `<thead><tr><th>Username</th><th>Created</th><th>Last seen</th><th>Status</th><th></th></tr></thead><tbody>`
+      + users.map(u => `<tr data-uid="${esc(u.uid)}" data-name="${esc(u.username)}">
+        <td>${esc(u.username)}${u.username === ADMIN_USERNAME ? ' <span class="tag">admin</span>' : ''}</td>
+        <td class="muted">${fmtDate(u.createdAt)}</td>
+        <td class="muted">${fmtDate(u.lastSeen)}</td>
+        <td><span class="status-pill ${esc(u.status)}">${esc(u.status)}</span></td>
+        <td>${u.status === 'active' && u.username !== ADMIN_USERNAME ? '<button class="btn small danger" type="button" data-act="delete-user">Delete</button>' : ''}</td>
+      </tr>`).join('') + '</tbody>';
+  } catch (err) {
+    table.innerHTML = `<tbody><tr><td class="error">${esc(friendlyError(err))}</td></tr></tbody>`;
+  }
+  table.onclick = async e => {
+    const btn = e.target.closest('button[data-act="delete-user"]');
+    if (!btn) return;
+    const tr = btn.closest('tr');
+    const name = tr.dataset.name;
+    if (!confirm(`Delete ${name}? They’ll be signed out for good and their saved data will be erased.`)) return;
+    try {
+      btn.disabled = true;
+      await updateDoc(doc(db, 'users', tr.dataset.uid), { status: 'deleted' });
+      await wipeUserData(tr.dataset.uid);
+      toast(`Deleted ${name}.`);
+      renderUsersTable();
+    } catch (err) { btn.disabled = false; toast(friendlyError(err), 5000); }
+  };
+}
+
+// The admin can't list another user's data, so delete every possible document for every page.
+async function wipeUserData(uid) {
+  const refs = [];
+  for (const p of S.pages) {
+    refs.push(doc(db, 'users', uid, 'pageData', p.id));
+    for (let i = 1; i < MAX_DATA_CHUNKS; i++) refs.push(doc(db, 'users', uid, 'pageData', `${p.id}~${i}`));
+  }
+  for (let i = 0; i < refs.length; i += 450) {
+    const batch = writeBatch(db);
+    refs.slice(i, i + 450).forEach(r => batch.delete(r));
+    await batch.commit();
+  }
+}
+
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
