@@ -403,6 +403,9 @@ var mem={},sess={getItem:function(k){return Object.prototype.hasOwnProperty.call
 try{Object.defineProperty(window,'localStorage',{value:store,configurable:true});}catch(e){}
 try{Object.defineProperty(window,'sessionStorage',{value:sess,configurable:true});}catch(e){}
 window.addEventListener('pagehide',function(){if(timer)send();});
+var lastTitle=null;function sendTitle(){var t=String(document.title||'');if(t===lastTitle)return;lastTitle=t;try{parent.postMessage({shidner:TOKEN,type:'title',title:t},PARENT);}catch(e){}}
+try{var td=Object.getOwnPropertyDescriptor(Document.prototype,'title');Object.defineProperty(document,'title',{configurable:true,enumerable:true,get:function(){return td.get.call(document);},set:function(v){td.set.call(document,v);sendTitle();}});}catch(e){}
+document.addEventListener('DOMContentLoaded',sendTitle);
 document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a||a.target)return;var h=a.getAttribute('href')||'';if(/^(https?:|mailto:|tel:)/i.test(h)){a.target='_blank';a.rel='noopener';}},true);
 })();<\/script>`;
 }
@@ -463,6 +466,7 @@ function mountFrame(page, html, items, data) {
   const host = $('#frame-host');
   host.replaceChildren(el);
   $('#page-status').hidden = true;
+  document.title = page.title;
   S.frame = {
     pageId: page.id, token, el, savedJSON: JSON.stringify(items), rev: data.rev, n: data.n,
     pending: null, pendingJSON: null, saving: false, timer: null, again: false,
@@ -477,13 +481,19 @@ async function closeFrame(silent) {
     S.frame = null;
   }
   $('#frame-host').replaceChildren();
+  document.title = 'Shidner';
 }
 
 function onFrameMessage(e) {
   const f = S.frame;
   if (!f || e.source !== f.el.contentWindow) return;
   const d = e.data;
-  if (!d || d.shidner !== f.token || d.type !== 'set' || typeof d.items !== 'object') return;
+  if (!d || d.shidner !== f.token) return;
+  if (d.type === 'title') {                  // the page's own title (e.g. a running clock) goes on the browser tab
+    if (typeof d.title === 'string') document.title = d.title.trim().slice(0, 120) || pageById(f.pageId)?.title || 'Shidner';
+    return;
+  }
+  if (d.type !== 'set' || typeof d.items !== 'object') return;
   const json = JSON.stringify(d.items);
   if (json === (f.pendingJSON ?? f.savedJSON)) return;
   f.pending = d.items; f.pendingJSON = json;
