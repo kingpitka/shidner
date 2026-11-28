@@ -7,7 +7,7 @@ A personal project lab. Every page sits behind a login, pages are organized in a
 - **GitHub Pages** serves only the shell: `index.html`, `style.css`, `app.js`.
 - **Firebase** (free Spark plan) handles accounts and stores everything else: the pages themselves and each user's saved data. The pages are not in this repo, so a hidden page stays private even though the repo is public.
 - **Pages run in a sandboxed frame.** Whatever a page saves to `localStorage` is copied to the signed-in user's account and restored in any browser. Pages need no changes to get this.
-- **Each user's data is private.** The admin can delete it but cannot read it.
+- **Each user's data is private.** The admin can delete it but cannot read it. The one exception is a page the admin shares (below): the people it's shared with can read the admin's data for that page.
 
 ## Files
 
@@ -35,6 +35,7 @@ A personal project lab. Every page sits behind a login, pages are organized in a
 - **Add a page:** *Admin* → choose the HTML file → title → folder → *Add page*. Use `/` for subfolders, for example `Deep Dives/English`.
 - **Reorder:** lower *Order* numbers come first. A folder sorts by its lowest-numbered page.
 - **Hide a page from other users:** untick *Visible*. You still see it, marked *hidden*.
+- **Share a page read-only:** type usernames in *Shared with*, separated by commas. Those people see the page even if it's hidden, showing *your* saved data for it, marked *read-only*; nothing they do there is saved. The page can check `window.shidner.readOnly` to hide its own edit buttons. Clear the box to stop sharing.
 - **Update a page:** *Replace* uploads a new HTML file. Users' saved data for that page is kept.
 - **Back up:** *Export all pages* downloads one file you can import again later.
 - **Remove a user:** *Delete* in the Users table signs them out for good and erases their saved data. The username stays reserved. To remove the login itself: Firebase console → *Authentication → Users*.

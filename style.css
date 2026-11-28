@@ -206,6 +206,7 @@ table.grid input[type=text], table.grid input[type=number] {
   width: 100%; min-width: 12rem; padding: 4px 6px; border: 1px solid transparent; background: transparent;
 }
 table.grid input[type=number] { min-width: 4.5rem; width: 4.5rem; }
+table.grid input[data-field=share] { min-width: 8rem; }
 table.grid input:hover { border-color: var(--rule); }
 table.grid input:focus { border-color: var(--ink); background: #fff; outline: none; }
 table.grid .actions { display: flex; gap: 6px; }
