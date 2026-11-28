@@ -59,7 +59,7 @@ function friendlyError(err) {
 // ---------------------------------------------------------------- state
 const S = {
   user: null, username: '', isAdmin: false,
-  pages: [],             // [{id, title, folder, order, hidden, n, legacyKeys, updatedAt}]
+  pages: [],             // [{id, title, folder, order, hidden, n, legacyKeys, shareWith, shareFrom, shareFromName, updatedAt}]
   htmlCache: new Map(),  // id -> {stamp, html}
   frame: null,           // the open page: {pageId, token, el, savedJSON, rev, n, pending, pendingJSON, saving, timer}
   route: '',
@@ -221,9 +221,22 @@ function setSync(state, text) {
 async function loadPages() {
   const col = collection(db, 'pages');
   const snap = await getDocs(S.isAdmin ? col : query(col, where('hidden', '==', false)));
-  S.pages = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  const byId = new Map(snap.docs.map(d => [d.id, { id: d.id, ...d.data() }]));
+  if (!S.isAdmin) {
+    // Pages the admin shared with this user, hidden ones included.
+    try {
+      const shared = await getDocs(query(col, where('shareWith', 'array-contains', S.username)));
+      for (const d of shared.docs) byId.set(d.id, { id: d.id, ...d.data() });
+    } catch (err) { console.warn('Shared pages not loaded:', err); }
+  }
+  S.pages = [...byId.values()];
   sortPages();
 }
+// A page shared with this user opens the sharer's saved data, read-only.
+const sharedView = p => !!(p && p.shareFrom && p.shareFrom !== S.user?.uid
+  && Array.isArray(p.shareWith) && p.shareWith.includes(S.username));
+const pageTag = p => sharedView(p) ? 'read-only'
+  : S.isAdmin && p.hidden && p.shareWith?.length ? 'shared' : p.hidden ? 'hidden' : '';
 function sortPages() {
   S.pages.sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || String(a.title).localeCompare(String(b.title)));
 }
@@ -274,8 +287,9 @@ function renderTree() {
         + renderNode(e.node) + '</li>';
     }
     const p = e.page;
-    return `<li><a href="#/p/${encodeURIComponent(p.id)}" class="${p.hidden ? 'is-hidden' : ''}"${p.id === current ? ' aria-current="page"' : ''}>`
-      + `<span>${esc(p.title)}</span>${p.hidden ? '<span class="tag">hidden</span>' : ''}</a></li>`;
+    const tag = pageTag(p);
+    return `<li><a href="#/p/${encodeURIComponent(p.id)}" class="${p.hidden && S.isAdmin ? 'is-hidden' : ''}"${p.id === current ? ' aria-current="page"' : ''}>`
+      + `<span>${esc(p.title)}</span>${tag ? `<span class="tag">${tag}</span>` : ''}</a></li>`;
   }).join('') + '</ul>';
   $('#tree').innerHTML = pages.length ? renderNode(buildTree(pages))
     : `<p class="empty">${q ? 'No pages match.' : (S.isAdmin ? 'No pages yet. Add some in Admin.' : 'No pages yet.')}</p>`;
@@ -322,7 +336,7 @@ function renderHome() {
   if (loose.length) groups.unshift({ name: 'Pages', pages: loose });
   const tile = p => {
     const sub = folderParts(p).slice(1).join(' / ');
-    const label = [sub, p.hidden ? 'hidden' : ''].filter(Boolean).join(' · ');
+    const label = [sub, pageTag(p)].filter(Boolean).join(' · ');
     return `<a class="tile" href="#/p/${encodeURIComponent(p.id)}"><strong>${esc(p.title)}</strong>${label ? `<span>${esc(label)}</span>` : ''}</a>`;
   };
   $('#view-home').innerHTML = `<div class="hero"><h1>Welcome, ${esc(S.username)}</h1><p>${S.pages.length} page${S.pages.length === 1 ? '' : 's'} in the lab.</p></div>`
@@ -349,14 +363,14 @@ async function loadPageHtml(page) {
 }
 
 // ---------------------------------------------------------------- saved data (per user, per page)
-const dataRef = (pageId, i = 0) => doc(db, 'users', S.user.uid, 'pageData', i ? `${pageId}~${i}` : pageId);
+const dataRef = (pageId, i = 0, uid = S.user.uid) => doc(db, 'users', uid, 'pageData', i ? `${pageId}~${i}` : pageId);
 
-async function loadUserData(pageId) {
-  const meta = await getDoc(dataRef(pageId));
+async function loadUserData(pageId, uid = S.user.uid) {
+  const meta = await getDoc(dataRef(pageId, 0, uid));
   if (!meta.exists()) return { exists: false, items: {}, rev: null, n: 0 };
   const m = meta.data();
   const n = Math.max(1, m.n || 1);
-  const rest = await Promise.all(Array.from({ length: n - 1 }, (_, k) => getDoc(dataRef(pageId, k + 1))));
+  const rest = await Promise.all(Array.from({ length: n - 1 }, (_, k) => getDoc(dataRef(pageId, k + 1, uid))));
   const json = [m.c0 || '', ...rest.map(s => (s.exists() ? s.data().c || '' : ''))].join('');
   let items = {};
   try { items = JSON.parse(json || '{}') || {}; } catch { items = {}; }
@@ -379,12 +393,16 @@ async function saveUserData(pageId, json, prevN) {
 // Pages run in a sandboxed iframe with no access to this site's login. Their localStorage is
 // replaced by an in-memory copy of the user's saved data; every change is posted back here and
 // written to Firestore, so it follows the user to any browser.
-function shimScript(token, items, parentOrigin) {
-  const data = JSON.stringify(items).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+// A shared page gets the sharer's data instead, read-only: window.shidner tells the page so, and
+// nothing it changes is saved.
+function shimScript(token, items, parentOrigin, info) {
+  const safe = v => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  const data = safe(items);
   return `<script>(function(){
-var TOKEN=${JSON.stringify(token)},PARENT=${JSON.stringify(parentOrigin)},data=${data},timer=null;
+var TOKEN=${JSON.stringify(token)},PARENT=${JSON.stringify(parentOrigin)},data=${data},timer=null,RO=${info.readOnly ? 'true' : 'false'};
+try{Object.defineProperty(window,'shidner',{value:Object.freeze(${safe(info)}),configurable:true});}catch(e){}
 var own=function(k){return Object.prototype.hasOwnProperty.call(data,k);};
-function send(){clearTimeout(timer);timer=null;try{parent.postMessage({shidner:TOKEN,type:'set',items:data},PARENT);}catch(e){}}
+function send(){clearTimeout(timer);timer=null;if(RO)return;try{parent.postMessage({shidner:TOKEN,type:'set',items:data},PARENT);}catch(e){}}
 function soon(){clearTimeout(timer);timer=setTimeout(send,250);}
 var api={
 getItem:function(k){k=String(k);return own(k)?data[k]:null;},
@@ -432,17 +450,18 @@ async function openPage(id, opts = {}) {
   if (!page) { pageStatus('Page not found', 'It may have been removed or hidden.'); setSync('idle', ''); return; }
   if (!opts.reload) { pageStatus('Loading…'); setSync('idle', ''); }
   try {
-    const [html, data] = await Promise.all([loadPageHtml(page), loadUserData(id)]);
+    const shared = sharedView(page);
+    const [html, data] = await Promise.all([loadPageHtml(page), loadUserData(id, shared ? page.shareFrom : S.user.uid)]);
     if (seq !== openSeq) return;
     let items = data.items;
     let migrated = false;
-    if (!data.exists && Array.isArray(page.legacyKeys)) {
+    if (!shared && !data.exists && Array.isArray(page.legacyKeys)) {
       // One-time import of data the old site kept in this browser's own storage.
       for (const k of page.legacyKeys) {
         try { const v = localStorage.getItem(k); if (v != null) { items[k] = v; migrated = true; } } catch {}
       }
     }
-    mountFrame(page, html, items, data);
+    mountFrame(page, html, items, data, shared);
     if (migrated) {
       S.frame.pending = items; S.frame.pendingJSON = JSON.stringify(items);
       await doSave();
@@ -456,13 +475,14 @@ async function openPage(id, opts = {}) {
   }
 }
 
-function mountFrame(page, html, items, data) {
+function mountFrame(page, html, items, data, shared = false) {
   const token = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2)) + CLIENT;
   const el = document.createElement('iframe');
   el.title = page.title;
   el.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads');
   el.setAttribute('allow', 'clipboard-write; fullscreen');
-  el.srcdoc = injectShim(html, shimScript(token, items, location.origin));
+  const info = { readOnly: shared, owner: shared ? (page.shareFromName || '') : S.username, user: S.username };
+  el.srcdoc = injectShim(html, shimScript(token, items, location.origin, info));
   const host = $('#frame-host');
   host.replaceChildren(el);
   $('#page-status').hidden = true;
@@ -470,8 +490,10 @@ function mountFrame(page, html, items, data) {
   S.frame = {
     pageId: page.id, token, el, savedJSON: JSON.stringify(items), rev: data.rev, n: data.n,
     pending: null, pendingJSON: null, saving: false, timer: null, again: false,
+    readOnly: shared, dataUid: shared ? page.shareFrom : S.user.uid,
   };
-  setSync('saved', data.exists ? 'Saved' : 'Synced');
+  if (shared) setSync('idle', `Read-only${page.shareFromName ? ` · ${page.shareFromName}` : ''}`);
+  else setSync('saved', data.exists ? 'Saved' : 'Synced');
 }
 
 async function closeFrame(silent) {
@@ -493,7 +515,7 @@ function onFrameMessage(e) {
     if (typeof d.title === 'string') document.title = d.title.trim().slice(0, 120) || pageById(f.pageId)?.title || 'Shidner';
     return;
   }
-  if (d.type !== 'set' || typeof d.items !== 'object') return;
+  if (d.type !== 'set' || typeof d.items !== 'object' || f.readOnly) return;
   const json = JSON.stringify(d.items);
   if (json === (f.pendingJSON ?? f.savedJSON)) return;
   f.pending = d.items; f.pendingJSON = json;
@@ -545,12 +567,12 @@ async function checkRemote() {
   if (!f || f.pending || f.saving || Date.now() - lastCheck < 3000) return;
   lastCheck = Date.now();
   try {
-    const snap = await getDoc(dataRef(f.pageId));
+    const snap = await getDoc(dataRef(f.pageId, 0, f.dataUid));
     if (S.frame !== f || f.pending || f.saving) return;
     const rev = snap.exists() ? snap.data().rev : null;
     if (rev && rev !== f.rev) {
       await openPage(f.pageId, { reload: true });
-      toast('Updated with changes from another browser.');
+      toast(f.readOnly ? 'Updated with the latest changes.' : 'Updated with changes from another browser.');
     }
   } catch {}
 }
@@ -591,6 +613,7 @@ async function renderAdmin() {
   <div class="panel">
     <h1>Admin</h1>
     <p class="note">Pages live in the database, not in the GitHub repo, so hidden pages stay private. Every signed-in user sees visible pages; hidden pages are only shown to you.</p>
+    <p class="note"><strong>Shared with</strong> lists usernames, separated by commas. They see that page even when it’s hidden, showing <em>your</em> saved data for it, read-only. Leave it empty to share with nobody.</p>
   </div>
   <div class="panel">
     <h2>Pages</h2>
@@ -625,6 +648,7 @@ function renderPagesTable() {
       <td><input type="text" data-field="folder" value="${esc(p.folder || '')}" list="folder-list" aria-label="Folder"></td>
       <td><input type="number" data-field="order" value="${esc(p.order ?? '')}" aria-label="Order"></td>
       <td><input type="checkbox" data-field="visible" aria-label="Visible to users" ${p.hidden ? '' : 'checked'}></td>
+      <td><input type="text" data-field="share" value="${esc((p.shareWith || []).join(', '))}" placeholder="nobody" aria-label="Shared with (usernames)"></td>
       <td class="muted">${p.size ? Math.round(p.size / 1024) + ' KB' : ''}</td>
       <td><div class="actions">
         <a class="btn small" href="#/p/${encodeURIComponent(p.id)}">Open</a>
@@ -632,8 +656,8 @@ function renderPagesTable() {
         <button class="btn small" type="button" data-act="download">Download</button>
         <button class="btn small danger" type="button" data-act="delete">Delete</button>
       </div></td></tr>`).join('');
-  $('#pages-table').innerHTML = `<thead><tr><th>Title</th><th>Folder</th><th>Order</th><th>Visible</th><th>Size</th><th></th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="6" class="muted">No pages yet. Import the bundle or add an HTML file.</td></tr>'}</tbody>`;
+  $('#pages-table').innerHTML = `<thead><tr><th>Title</th><th>Folder</th><th>Order</th><th>Visible</th><th>Shared with</th><th>Size</th><th></th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="7" class="muted">No pages yet. Import the bundle or add an HTML file.</td></tr>'}</tbody>`;
 }
 
 function wireAdmin() {
@@ -656,11 +680,20 @@ function wireAdmin() {
         if (field === 'folder') patch.folder = e.target.value.split('/').map(s => s.trim()).filter(Boolean).join('/');
         if (field === 'order') patch.order = Number(e.target.value) || 0;
         if (field === 'visible') patch.hidden = !e.target.checked;
+        if (field === 'share') {
+          const names = [...new Set(e.target.value.split(/[\s,;]+/).map(n => n.trim().toLowerCase()).filter(Boolean))];
+          const bad = names.filter(n => !USERNAME_RE.test(n));
+          if (bad.length) { e.target.value = (page.shareWith || []).join(', '); return toast(`Not a username: ${bad.join(', ')}`, 5000); }
+          patch.shareWith = names.filter(n => n !== S.username);
+          patch.shareFrom = S.user.uid;
+          patch.shareFromName = S.username;
+          e.target.value = patch.shareWith.join(', ');
+        }
         patch.metaUpdatedAt = serverTimestamp();
         await updateDoc(doc(db, 'pages', page.id), patch);
         Object.assign(page, patch);
         sortPages(); renderTree();
-        toast('Saved.');
+        toast(field === 'share' ? (patch.shareWith.length ? `Shared with ${patch.shareWith.join(', ')}.` : 'Not shared.') : 'Saved.');
       }
     } catch (err) { toast(friendlyError(err), 5000); }
   });
@@ -717,6 +750,7 @@ function wireAdmin() {
         toast(`Importing ${++done} of ${list.length}…`, 60000);
         const meta = { id: slugify(p.id), title: String(p.title), folder: String(p.folder || ''), order: Number(p.order) || 0, hidden: !!p.hidden };
         if (Array.isArray(p.legacyKeys)) meta.legacyKeys = p.legacyKeys.map(String);
+        if (Array.isArray(p.shareWith)) Object.assign(meta, { shareWith: p.shareWith.map(String), shareFrom: String(p.shareFrom || ''), shareFromName: String(p.shareFromName || '') });
         await savePage(meta, p.html);
       }
       toast(`Imported ${list.length} pages.`);
@@ -730,6 +764,7 @@ function wireAdmin() {
       for (const p of S.pages) {
         const entry = { id: p.id, title: p.title, folder: p.folder || '', order: p.order ?? 0, hidden: !!p.hidden, html: await loadPageHtml(p) };
         if (p.legacyKeys) entry.legacyKeys = p.legacyKeys;
+        if (p.shareWith?.length) Object.assign(entry, { shareWith: p.shareWith, shareFrom: p.shareFrom || '', shareFromName: p.shareFromName || '' });
         pages.push(entry);
       }
       download(`shidner-pages-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ format: 'shidner-pages', version: 1, pages }), 'application/json');
@@ -748,6 +783,7 @@ async function savePage(meta, html) {
     n: parts.length, size: html.length, updatedAt: serverTimestamp(),
   };
   if (meta.legacyKeys) record.legacyKeys = meta.legacyKeys;
+  if (Array.isArray(meta.shareWith)) Object.assign(record, { shareWith: meta.shareWith, shareFrom: meta.shareFrom || '', shareFromName: meta.shareFromName || '' });
   batch.set(doc(db, 'pages', meta.id), record);
   parts.forEach((h, i) => batch.set(doc(db, 'pages', meta.id, 'chunks', String(i)), { html: h }));
   for (let i = parts.length; i < prevN; i++) batch.delete(doc(db, 'pages', meta.id, 'chunks', String(i)));

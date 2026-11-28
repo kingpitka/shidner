@@ -22,6 +22,19 @@ service cloud.firestore {
     function active() {
       return signedIn() && get(profilePath()).data.status == 'active';
     }
+    // The admin can share a page with listed usernames ("Shared with" in Admin).
+    function sharedWithMe(page) {
+      return active() && usernameFromToken() in page.get('shareWith', []);
+    }
+    function pageDoc(pageId) {
+      return get(/databases/$(database)/documents/pages/$(pageId)).data;
+    }
+    // Saved data docs are named <pageId> or <pageId>~<n>. Users a page is shared with may read
+    // the sharer's data for that page, and nothing else.
+    function sharedDataReadable(owner, docId) {
+      let page = pageDoc(docId.split('~')[0]);
+      return page.get('shareFrom', '') == owner && sharedWithMe(page);
+    }
 
     // One profile per account: { username, status, createdAt, lastSeen }
     match /users/{uid} {
@@ -36,22 +49,28 @@ service cloud.firestore {
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen']));
       allow delete: if false;
 
-      // Each user's saved data for each page. Private to that user.
+      // Each user's saved data for each page. Private to that user, except that people a page
+      // is shared with may read the sharer's data for that one page.
       // The admin may delete it (when deleting an account) but cannot read it.
       match /pageData/{docId} {
         allow read, write: if signedIn() && request.auth.uid == uid && active();
+        allow read: if sharedDataReadable(uid, docId);
         allow delete: if isAdmin();
       }
     }
 
-    // The page registry. Signed-in users see visible pages; the admin sees and edits everything.
+    // The page registry. Signed-in users see visible pages and pages shared with them;
+    // the admin sees and edits everything.
     match /pages/{pageId} {
-      allow get, list: if isAdmin() || (active() && resource.data.hidden == false);
+      allow get, list: if isAdmin()
+        || (active() && resource.data.hidden == false)
+        || (active() && usernameFromToken() in resource.data.shareWith);
       allow write: if isAdmin();
 
       match /chunks/{chunkId} {
         allow read: if isAdmin()
-          || (active() && get(/databases/$(database)/documents/pages/$(pageId)).data.hidden == false);
+          || (active() && pageDoc(pageId).hidden == false)
+          || sharedWithMe(pageDoc(pageId));
         allow write: if isAdmin();
       }
     }
