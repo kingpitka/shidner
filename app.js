@@ -5,7 +5,7 @@ import {
   signOut, updatePassword, reauthenticateWithCredential, EmailAuthProvider,
 } from 'https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js';
 import {
-  getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, collection, query, where,
+  getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, collection, query, where,
   writeBatch, serverTimestamp,
 } from 'https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js';
 import { firebaseConfig, ADMIN_USERNAME, USER_EMAIL_DOMAIN } from './firebase-config.js';
@@ -17,6 +17,9 @@ const CHUNK = 250000;                 // characters per Firestore document (stay
 const MAX_DATA_CHUNKS = 16;           // saved data per page tops out around 4 MB (browser localStorage holds ~5 MB)
 const CLIENT = Math.random().toString(36).slice(2, 8);
 const USERNAME_RE = /^[a-z0-9][a-z0-9_-]{2,23}$/;
+const FEED_KEY = 'shidner.feed';      // a page that wants a Claude feed writes its summary to this localStorage key
+const FEED_ID_RE = /^[A-Za-z0-9_-]{20,64}$/;
+const FEED_MAX = 200000;              // characters published per feed
 
 const chunk = (s, n = CHUNK) => { const out = []; for (let i = 0; i < s.length; i += n) out.push(s.slice(i, i + n)); return out.length ? out : ['']; };
 const emailFor = u => `${u}@${USER_EMAIL_DOMAIN}`;
@@ -63,6 +66,8 @@ const S = {
   htmlCache: new Map(),  // id -> {stamp, html}
   frame: null,           // the open page: {pageId, token, el, savedJSON, rev, n, pending, pendingJSON, saving, timer}
   route: '',
+  feedKeys: new Map(),   // admin only: pageId -> secret feed id
+  feedSent: new Map(),   // pageId -> text last published this session
 };
 let auth, db;
 let loginNotice = '';
@@ -101,6 +106,7 @@ async function onAuth(user) {
   const ok = await ensureProfile(user);
   if (!ok) return;
   await loadPages();
+  await loadFeedKeys();
   show('#app');
   $('#nav-account').textContent = S.username;
   $('#nav-admin').hidden = !S.isAdmin;
@@ -389,6 +395,54 @@ async function saveUserData(pageId, json, prevN) {
   return { rev, n: parts.length };
 }
 
+// ---------------------------------------------------------------- Claude feeds
+// The admin can give a page a secret feed id (Admin → Claude feed). Whenever the admin's own data for
+// that page is saved, the page's summary (the FEED_KEY item it writes to localStorage, or all of its
+// data if it writes none) is copied to feeds/<id>. Anyone holding the id can read that one document,
+// which is how a scheduled Claude task reads it; nobody can list feeds, and the ids live in an
+// admin-only collection so other users never see them.
+async function loadFeedKeys() {
+  S.feedKeys = new Map();
+  if (!S.isAdmin) return;
+  try {
+    const snap = await getDocs(collection(db, 'feedKeys'));
+    for (const d of snap.docs) if (FEED_ID_RE.test(d.data().feedId || '')) S.feedKeys.set(d.id, d.data().feedId);
+  } catch (err) { console.warn('Feed ids not loaded:', err); }
+}
+
+function feedText(items) {
+  if (typeof items[FEED_KEY] === 'string') return { text: items[FEED_KEY], format: 'summary' };
+  const out = {};
+  for (const [k, v] of Object.entries(items)) { try { out[k] = JSON.parse(v); } catch { out[k] = v; } }
+  return { text: JSON.stringify(out, null, 1), format: 'raw' };
+}
+
+async function publishFeed(pageId, items, force = false) {
+  const feedId = S.feedKeys.get(pageId);
+  if (!S.isAdmin || !feedId) return;
+  let { text, format } = feedText(items);
+  if (text.length > FEED_MAX) text = text.slice(0, FEED_MAX);
+  if (!force && S.feedSent.get(pageId) === text) return;
+  await setDoc(doc(db, 'feeds', feedId), {
+    page: pageId, title: pageById(pageId)?.title || pageId, text, format, updatedAt: serverTimestamp(),
+  });
+  S.feedSent.set(pageId, text);
+}
+
+async function setFeedId(page, feedId) {
+  const old = S.feedKeys.get(page.id);
+  if (old && old !== feedId) await deleteDoc(doc(db, 'feeds', old));
+  if (!feedId) {
+    await deleteDoc(doc(db, 'feedKeys', page.id));
+    S.feedKeys.delete(page.id);
+    return;
+  }
+  await setDoc(doc(db, 'feedKeys', page.id), { feedId });
+  S.feedKeys.set(page.id, feedId);
+  const data = await loadUserData(page.id);
+  await publishFeed(page.id, data.items, true);
+}
+
 // ---------------------------------------------------------------- the page frame
 // Pages run in a sandboxed iframe with no access to this site's login. Their localStorage is
 // replaced by an in-memory copy of the user's saved data; every change is posted back here and
@@ -537,6 +591,7 @@ async function doSave() {
       const res = await saveUserData(pageId, json, f.n || 0);
       f.savedJSON = json; f.rev = res.rev; f.n = res.n;
       if (S.frame === f && !f.pending) setSync('saved', 'Saved');
+      if (!f.readOnly) publishFeed(pageId, JSON.parse(json)).catch(err => console.warn('Feed not published:', err));
     } catch (err) {
       console.error(err);
       if (err.code === 'too-large') {
@@ -614,6 +669,7 @@ async function renderAdmin() {
     <h1>Admin</h1>
     <p class="note">Pages live in the database, not in the GitHub repo, so hidden pages stay private. Every signed-in user sees visible pages; hidden pages are only shown to you.</p>
     <p class="note"><strong>Shared with</strong> lists usernames, separated by commas. They see that page even when it’s hidden, showing <em>your</em> saved data for it, read-only. Leave it empty to share with nobody.</p>
+    <p class="note"><strong>Claude feed</strong> takes a secret id (20 to 64 letters, digits, - or _). While it’s set, every save of <em>your</em> data on that page publishes the page’s summary to a link only someone holding the id can open, for a scheduled Claude task to read. Clear it to stop and remove the published copy.</p>
   </div>
   <div class="panel">
     <h2>Pages</h2>
@@ -649,6 +705,7 @@ function renderPagesTable() {
       <td><input type="number" data-field="order" value="${esc(p.order ?? '')}" aria-label="Order"></td>
       <td><input type="checkbox" data-field="visible" aria-label="Visible to users" ${p.hidden ? '' : 'checked'}></td>
       <td><input type="text" data-field="share" value="${esc((p.shareWith || []).join(', '))}" placeholder="nobody" aria-label="Shared with (usernames)"></td>
+      <td><input type="password" data-field="feed" value="${esc(S.feedKeys.get(p.id) || '')}" placeholder="off" autocomplete="off" aria-label="Claude feed id"></td>
       <td class="muted">${p.size ? Math.round(p.size / 1024) + ' KB' : ''}</td>
       <td><div class="actions">
         <a class="btn small" href="#/p/${encodeURIComponent(p.id)}">Open</a>
@@ -656,8 +713,8 @@ function renderPagesTable() {
         <button class="btn small" type="button" data-act="download">Download</button>
         <button class="btn small danger" type="button" data-act="delete">Delete</button>
       </div></td></tr>`).join('');
-  $('#pages-table').innerHTML = `<thead><tr><th>Title</th><th>Folder</th><th>Order</th><th>Visible</th><th>Shared with</th><th>Size</th><th></th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="7" class="muted">No pages yet. Import the bundle or add an HTML file.</td></tr>'}</tbody>`;
+  $('#pages-table').innerHTML = `<thead><tr><th>Title</th><th>Folder</th><th>Order</th><th>Visible</th><th>Shared with</th><th>Claude feed</th><th>Size</th><th></th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="8" class="muted">No pages yet. Import the bundle or add an HTML file.</td></tr>'}</tbody>`;
 }
 
 function wireAdmin() {
@@ -674,6 +731,11 @@ function wireAdmin() {
         if (!file) return;
         await savePage({ ...page }, await file.text());
         toast(`Replaced ${page.title}.`);
+      } else if (field === 'feed') {
+        const id = e.target.value.trim();
+        if (id && !FEED_ID_RE.test(id)) { e.target.value = S.feedKeys.get(page.id) || ''; return toast('A feed id is 20 to 64 letters, digits, - or _.', 5000); }
+        await setFeedId(page, id);
+        toast(id ? `Feed on for ${page.title}.` : `Feed off for ${page.title}.`);
       } else if (field) {
         const patch = {};
         if (field === 'title') { const t = e.target.value.trim(); if (!t) { e.target.value = page.title; return; } patch.title = t; }
@@ -801,6 +863,7 @@ async function deletePage(page) {
   for (let i = 0; i < Math.max(1, page.n || 1); i++) batch.delete(doc(db, 'pages', page.id, 'chunks', String(i)));
   batch.delete(doc(db, 'pages', page.id));
   await batch.commit();
+  if (S.feedKeys.has(page.id)) await setFeedId(page, '').catch(err => console.warn('Feed not removed:', err));
   S.pages = S.pages.filter(p => p.id !== page.id);
   S.htmlCache.delete(page.id);
   renderTree(); renderPagesTable();

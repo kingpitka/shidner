@@ -59,6 +59,22 @@ service cloud.firestore {
       }
     }
 
+    // Claude feeds: a page's summary, published from the admin's own data so a scheduled Claude
+    // task can read it. Anyone holding a feed's unguessable id can read that one document;
+    // nobody can list feeds, and only the admin writes them.
+    match /feeds/{feedId} {
+      allow get: if feedId.size() >= 20;
+      allow list: if false;
+      allow create, update: if isAdmin() && feedId.size() >= 20
+        && request.resource.data.keys().hasOnly(['page', 'title', 'text', 'format', 'updatedAt'])
+        && request.resource.data.text is string && request.resource.data.text.size() <= 200000;
+      allow delete: if isAdmin();
+    }
+    // Which feed id belongs to which page. Admin only, so feed ids never reach other users.
+    match /feedKeys/{pageId} {
+      allow read, write: if isAdmin();
+    }
+
     // The page registry. Signed-in users see visible pages and pages shared with them;
     // the admin sees and edits everything.
     match /pages/{pageId} {
