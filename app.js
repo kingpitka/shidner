@@ -6,7 +6,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js';
 import {
   getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, collection, query, where,
-  writeBatch, serverTimestamp,
+  writeBatch, serverTimestamp, onSnapshot,
 } from 'https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js';
 import { firebaseConfig, ADMIN_USERNAME, USER_EMAIL_DOMAIN } from './firebase-config.js';
 
@@ -15,6 +15,8 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const CHUNK = 250000;                 // characters per Firestore document (stays under the 1 MiB limit)
 const MAX_DATA_CHUNKS = 16;           // saved data per page tops out around 4 MB (browser localStorage holds ~5 MB)
+const LIVE_KEY_RE = /^[A-Za-z0-9_~-]{1,200}$/;   // item names on a page edited together
+const MAX_LIVE_ITEM = 50000;          // characters per item; firestore.rules has the same limit
 const CLIENT = Math.random().toString(36).slice(2, 8);
 const USERNAME_RE = /^[a-z0-9][a-z0-9_-]{2,23}$/;
 
@@ -174,6 +176,7 @@ function wireLogin() {
 function wireApp() {
   $('#signout').addEventListener('click', async () => {
     await flushSave();
+    await settleLive();
     await signOut(auth);
     location.hash = '#/';
   });
@@ -203,7 +206,7 @@ function wireApp() {
   window.addEventListener('focus', checkRemote);
   window.addEventListener('beforeunload', e => {
     const f = S.frame;
-    if (f && (f.pending || f.saving)) { flushSave(); e.preventDefault(); e.returnValue = ''; }
+    if (f && (f.pending || f.saving || f.liveBusy)) { flushSave(); e.preventDefault(); e.returnValue = ''; }
   });
 }
 function setNav(open) {
@@ -228,14 +231,24 @@ async function loadPages() {
       const shared = await getDocs(query(col, where('shareWith', 'array-contains', S.username)));
       for (const d of shared.docs) byId.set(d.id, { id: d.id, ...d.data() });
     } catch (err) { console.warn('Shared pages not loaded:', err); }
+    // Pages this user edits together with the admin.
+    try {
+      const joint = await getDocs(query(col, where('editWith', 'array-contains', S.username)));
+      for (const d of joint.docs) byId.set(d.id, { id: d.id, ...d.data() });
+    } catch (err) { console.warn('Pages edited together not loaded:', err); }
   }
   S.pages = [...byId.values()];
   sortPages();
 }
+// A page with "Edits with" names keeps one live copy that the admin and those people all change.
+// Anyone in "Shared with" can watch that copy.
+const listed = (p, field) => Array.isArray(p?.[field]) && p[field].includes(S.username);
+const liveEdit = p => !!p?.editWith?.length && (S.isAdmin || listed(p, 'editWith'));
+const liveView = p => liveEdit(p) || (!!p?.editWith?.length && listed(p, 'shareWith'));
 // A page shared with this user opens the sharer's saved data, read-only.
-const sharedView = p => !!(p && p.shareFrom && p.shareFrom !== S.user?.uid
+const sharedView = p => !!(p && !liveView(p) && p.shareFrom && p.shareFrom !== S.user?.uid
   && Array.isArray(p.shareWith) && p.shareWith.includes(S.username));
-const pageTag = p => sharedView(p) ? 'read-only'
+const pageTag = p => liveEdit(p) ? 'live' : sharedView(p) || liveView(p) ? 'read-only'
   : S.isAdmin && p.hidden && p.shareWith?.length ? 'shared' : p.hidden ? 'hidden' : '';
 function sortPages() {
   S.pages.sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || String(a.title).localeCompare(String(b.title)));
@@ -395,12 +408,20 @@ async function saveUserData(pageId, json, prevN) {
 // written to Firestore, so it follows the user to any browser.
 // A shared page gets the sharer's data instead, read-only: window.shidner tells the page so, and
 // nothing it changes is saved.
+// A page edited together also gets window.shidner.live: on(fn) is called with {full, ops} (every item
+// first, then changes as people make them) and set(ops) writes. ops maps an item name to a string, or
+// to null to delete it.
 function shimScript(token, items, parentOrigin, info) {
   const safe = v => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   const data = safe(items);
   return `<script>(function(){
 var TOKEN=${JSON.stringify(token)},PARENT=${JSON.stringify(parentOrigin)},data=${data},timer=null,RO=${info.readOnly ? 'true' : 'false'};
-try{Object.defineProperty(window,'shidner',{value:Object.freeze(${safe(info)}),configurable:true});}catch(e){}
+var info=${safe(info)},heard=null;
+if(info.live)info.live=Object.freeze({
+on:function(fn){heard=fn;parent.postMessage({shidner:TOKEN,type:'live-on'},PARENT);},
+set:function(ops){if(!RO)parent.postMessage({shidner:TOKEN,type:'live-set',ops:ops},PARENT);}});
+window.addEventListener('message',function(e){if(e.source===parent&&e.data&&e.data.shidner===TOKEN&&heard)heard({full:!!e.data.full,ops:e.data.ops});});
+try{Object.defineProperty(window,'shidner',{value:Object.freeze(info),configurable:true});}catch(e){}
 var own=function(k){return Object.prototype.hasOwnProperty.call(data,k);};
 function send(){clearTimeout(timer);timer=null;if(RO)return;try{parent.postMessage({shidner:TOKEN,type:'set',items:data},PARENT);}catch(e){}}
 function soon(){clearTimeout(timer);timer=setTimeout(send,250);}
@@ -450,7 +471,7 @@ async function openPage(id, opts = {}) {
   if (!page) { pageStatus('Page not found', 'It may have been removed or hidden.'); setSync('idle', ''); return; }
   if (!opts.reload) { pageStatus('Loading…'); setSync('idle', ''); }
   try {
-    const shared = sharedView(page);
+    const shared = sharedView(page), live = liveView(page);
     const [html, data] = await Promise.all([loadPageHtml(page), loadUserData(id, shared ? page.shareFrom : S.user.uid)]);
     if (seq !== openSeq) return;
     let items = data.items;
@@ -461,7 +482,7 @@ async function openPage(id, opts = {}) {
         try { const v = localStorage.getItem(k); if (v != null) { items[k] = v; migrated = true; } } catch {}
       }
     }
-    mountFrame(page, html, items, data, shared);
+    mountFrame(page, html, items, data, shared, live);
     if (migrated) {
       S.frame.pending = items; S.frame.pendingJSON = JSON.stringify(items);
       await doSave();
@@ -475,29 +496,100 @@ async function openPage(id, opts = {}) {
   }
 }
 
-function mountFrame(page, html, items, data, shared = false) {
+function mountFrame(page, html, items, data, shared = false, live = false) {
   const token = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2)) + CLIENT;
   const el = document.createElement('iframe');
   el.title = page.title;
   el.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads');
   el.setAttribute('allow', 'clipboard-write; fullscreen');
-  const info = { readOnly: shared, owner: shared ? (page.shareFromName || '') : S.username, user: S.username };
+  const readOnly = shared || (live && !liveEdit(page));
+  const info = { readOnly, owner: shared ? (page.shareFromName || '') : S.username, user: S.username, live };
   el.srcdoc = injectShim(html, shimScript(token, items, location.origin, info));
   const host = $('#frame-host');
+  S.frame?.unsub?.();
   host.replaceChildren(el);
   $('#page-status').hidden = true;
   document.title = page.title;
   S.frame = {
     pageId: page.id, token, el, savedJSON: JSON.stringify(items), rev: data.rev, n: data.n,
     pending: null, pendingJSON: null, saving: false, timer: null, again: false,
-    readOnly: shared, dataUid: shared ? page.shareFrom : S.user.uid,
+    readOnly, dataUid: shared ? page.shareFrom : S.user.uid,
+    live, liveItems: null, liveBusy: 0, heard: false, unsub: null,
   };
-  if (shared) setSync('idle', `Read-only${page.shareFromName ? ` · ${page.shareFromName}` : ''}`);
+  if (live) startLive(S.frame);
+  else if (shared) setSync('idle', `Read-only${page.shareFromName ? ` · ${page.shareFromName}` : ''}`);
   else setSync('saved', data.exists ? 'Saved' : 'Synced');
+}
+
+// ---------------------------------------------------------------- pages edited together
+// One Firestore document per item at pages/<id>/live/<item>, so two people changing different things
+// never overwrite each other. The listener passes other people's changes to the page as they happen.
+function liveStatus(f) {
+  if (S.frame !== f) return;
+  if (f.liveBusy) setSync('saving', navigator.onLine ? 'Saving…' : 'Offline · will save');
+  else if (f.liveItems) setSync('saved', f.readOnly ? 'Live · read-only' : 'Live');
+  else setSync('pending', 'Connecting…');
+}
+function postLive(f, ops, full) {
+  // The sandboxed page has no origin of its own, so '*' is the only target that reaches it.
+  f.el.contentWindow?.postMessage({ shidner: f.token, ops, full }, '*');
+}
+function startLive(f) {
+  liveStatus(f);
+  f.unsub = onSnapshot(collection(db, 'pages', f.pageId, 'live'), { includeMetadataChanges: true }, snap => {
+    if (S.frame !== f || (!f.liveItems && snap.metadata.fromCache)) return;   // wait for the server's copy
+    const first = !f.liveItems, ops = {};
+    const changes = first ? snap.docs.map(d => ({ type: 'added', doc: d })) : snap.docChanges({ includeMetadataChanges: true });
+    f.liveItems ??= {};
+    for (const ch of changes) {
+      const k = ch.doc.id;
+      if (ch.type === 'removed') { delete f.liveItems[k]; ops[k] = null; continue; }
+      f.liveItems[k] = String(ch.doc.data().v ?? '');
+      if (!ch.doc.metadata.hasPendingWrites) ops[k] = f.liveItems[k];   // the page already has its own changes
+    }
+    if (f.heard) {
+      if (first) postLive(f, f.liveItems, true);
+      else if (Object.keys(ops).length) postLive(f, ops, false);
+    }
+    liveStatus(f);
+  }, err => {
+    console.error(err);
+    if (S.frame !== f) return;
+    f.unsub = null; f.el.remove();
+    pageStatus('Couldn’t open the live copy', friendlyError(err));
+    setSync('error', 'Not loaded');
+  });
+}
+async function writeLive(f, ops) {
+  const list = Object.entries(ops).filter(([k, v]) => LIVE_KEY_RE.test(k) && (v === null || (typeof v === 'string' && v.length <= MAX_LIVE_ITEM)));
+  if (list.length < Object.keys(ops).length) toast('Part of that change is too large to save.', 5000);
+  if (!list.length) return;
+  f.liveBusy++; liveStatus(f);
+  try {
+    const jobs = [];
+    for (let i = 0; i < list.length; i += 20) {
+      const batch = writeBatch(db);
+      for (const [k, v] of list.slice(i, i + 20)) {
+        const ref = doc(db, 'pages', f.pageId, 'live', k);
+        v === null ? batch.delete(ref) : batch.set(ref, { v, by: S.username, at: serverTimestamp() });
+      }
+      jobs.push(batch.commit());
+    }
+    await Promise.all(jobs);
+  } catch (err) {
+    console.error(err);
+    toast(`Not saved. ${friendlyError(err)}`, 6000);
+  } finally { f.liveBusy--; liveStatus(f); }
+}
+// Leaving the site drops writes that haven't reached the server, so give them a moment.
+async function settleLive(ms = 4000) {
+  const end = Date.now() + ms;
+  while (S.frame?.liveBusy && Date.now() < end) await new Promise(r => setTimeout(r, 100));
 }
 
 async function closeFrame(silent) {
   if (S.frame) {
+    S.frame.unsub?.();
     if (!silent) await flushSave();
     clearTimeout(S.frame.timer);
     S.frame = null;
@@ -513,6 +605,15 @@ function onFrameMessage(e) {
   if (!d || d.shidner !== f.token) return;
   if (d.type === 'title') {                  // the page's own title (e.g. a running clock) goes on the browser tab
     if (typeof d.title === 'string') document.title = d.title.trim().slice(0, 120) || pageById(f.pageId)?.title || 'Shidner';
+    return;
+  }
+  if (f.live && d.type === 'live-on') {
+    f.heard = true;
+    if (f.liveItems) postLive(f, f.liveItems, true);
+    return;
+  }
+  if (f.live && d.type === 'live-set') {
+    if (!f.readOnly && d.ops && typeof d.ops === 'object') writeLive(f, d.ops);
     return;
   }
   if (d.type !== 'set' || typeof d.items !== 'object' || f.readOnly) return;
@@ -614,6 +715,7 @@ async function renderAdmin() {
     <h1>Admin</h1>
     <p class="note">Pages live in the database, not in the GitHub repo, so hidden pages stay private. Every signed-in user sees visible pages; hidden pages are only shown to you.</p>
     <p class="note"><strong>Shared with</strong> lists usernames, separated by commas. They see that page even when it’s hidden, showing <em>your</em> saved data for it, read-only. Leave it empty to share with nobody.</p>
+    <p class="note"><strong>Edits with</strong> lists usernames who change a page together with you. The page then has one live copy that you all see and edit at once. It only works on pages built for it, such as Trip board. Have each person create their account before you add their name, so nobody else can claim it.</p>
   </div>
   <div class="panel">
     <h2>Pages</h2>
@@ -649,6 +751,7 @@ function renderPagesTable() {
       <td><input type="number" data-field="order" value="${esc(p.order ?? '')}" aria-label="Order"></td>
       <td><input type="checkbox" data-field="visible" aria-label="Visible to users" ${p.hidden ? '' : 'checked'}></td>
       <td><input type="text" data-field="share" value="${esc((p.shareWith || []).join(', '))}" placeholder="nobody" aria-label="Shared with (usernames)"></td>
+      <td><input type="text" data-field="edit" value="${esc((p.editWith || []).join(', '))}" placeholder="nobody" aria-label="Edits with (usernames)"></td>
       <td class="muted">${p.size ? Math.round(p.size / 1024) + ' KB' : ''}</td>
       <td><div class="actions">
         <a class="btn small" href="#/p/${encodeURIComponent(p.id)}">Open</a>
@@ -656,8 +759,8 @@ function renderPagesTable() {
         <button class="btn small" type="button" data-act="download">Download</button>
         <button class="btn small danger" type="button" data-act="delete">Delete</button>
       </div></td></tr>`).join('');
-  $('#pages-table').innerHTML = `<thead><tr><th>Title</th><th>Folder</th><th>Order</th><th>Visible</th><th>Shared with</th><th>Size</th><th></th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="7" class="muted">No pages yet. Import the bundle or add an HTML file.</td></tr>'}</tbody>`;
+  $('#pages-table').innerHTML = `<thead><tr><th>Title</th><th>Folder</th><th>Order</th><th>Visible</th><th>Shared with</th><th>Edits with</th><th>Size</th><th></th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="8" class="muted">No pages yet. Import the bundle or add an HTML file.</td></tr>'}</tbody>`;
 }
 
 function wireAdmin() {
@@ -680,20 +783,20 @@ function wireAdmin() {
         if (field === 'folder') patch.folder = e.target.value.split('/').map(s => s.trim()).filter(Boolean).join('/');
         if (field === 'order') patch.order = Number(e.target.value) || 0;
         if (field === 'visible') patch.hidden = !e.target.checked;
-        if (field === 'share') {
+        if (field === 'share' || field === 'edit') {
           const names = [...new Set(e.target.value.split(/[\s,;]+/).map(n => n.trim().toLowerCase()).filter(Boolean))];
           const bad = names.filter(n => !USERNAME_RE.test(n));
-          if (bad.length) { e.target.value = (page.shareWith || []).join(', '); return toast(`Not a username: ${bad.join(', ')}`, 5000); }
-          patch.shareWith = names.filter(n => n !== S.username);
-          patch.shareFrom = S.user.uid;
-          patch.shareFromName = S.username;
-          e.target.value = patch.shareWith.join(', ');
+          if (bad.length) { e.target.value = (page[field + 'With'] || []).join(', '); return toast(`Not a username: ${bad.join(', ')}`, 5000); }
+          const others = names.filter(n => n !== S.username);
+          if (field === 'edit') Object.assign(patch, { editWith: others, shareWith: page.shareWith || [] });   // the rules read both
+          else Object.assign(patch, { shareWith: others, shareFrom: S.user.uid, shareFromName: S.username });
+          e.target.value = others.join(', ');
         }
         patch.metaUpdatedAt = serverTimestamp();
         await updateDoc(doc(db, 'pages', page.id), patch);
         Object.assign(page, patch);
         sortPages(); renderTree();
-        toast(field === 'share' ? (patch.shareWith.length ? `Shared with ${patch.shareWith.join(', ')}.` : 'Not shared.') : 'Saved.');
+        toast(field === 'edit' ? (patch.editWith.length ? `Edited together with ${patch.editWith.join(', ')}.` : 'Only you edit this page.') : field === 'share' ? (patch.shareWith.length ? `Shared with ${patch.shareWith.join(', ')}.` : 'Not shared.') : 'Saved.');
       }
     } catch (err) { toast(friendlyError(err), 5000); }
   });
@@ -751,6 +854,7 @@ function wireAdmin() {
         const meta = { id: slugify(p.id), title: String(p.title), folder: String(p.folder || ''), order: Number(p.order) || 0, hidden: !!p.hidden };
         if (Array.isArray(p.legacyKeys)) meta.legacyKeys = p.legacyKeys.map(String);
         if (Array.isArray(p.shareWith)) Object.assign(meta, { shareWith: p.shareWith.map(String), shareFrom: String(p.shareFrom || ''), shareFromName: String(p.shareFromName || '') });
+        if (Array.isArray(p.editWith)) meta.editWith = p.editWith.map(String);
         await savePage(meta, p.html);
       }
       toast(`Imported ${list.length} pages.`);
@@ -765,6 +869,7 @@ function wireAdmin() {
         const entry = { id: p.id, title: p.title, folder: p.folder || '', order: p.order ?? 0, hidden: !!p.hidden, html: await loadPageHtml(p) };
         if (p.legacyKeys) entry.legacyKeys = p.legacyKeys;
         if (p.shareWith?.length) Object.assign(entry, { shareWith: p.shareWith, shareFrom: p.shareFrom || '', shareFromName: p.shareFromName || '' });
+        if (p.editWith?.length) entry.editWith = p.editWith;
         pages.push(entry);
       }
       download(`shidner-pages-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ format: 'shidner-pages', version: 1, pages }), 'application/json');
@@ -784,6 +889,7 @@ async function savePage(meta, html) {
   };
   if (meta.legacyKeys) record.legacyKeys = meta.legacyKeys;
   if (Array.isArray(meta.shareWith)) Object.assign(record, { shareWith: meta.shareWith, shareFrom: meta.shareFrom || '', shareFromName: meta.shareFromName || '' });
+  if (Array.isArray(meta.editWith)) record.editWith = meta.editWith;
   batch.set(doc(db, 'pages', meta.id), record);
   parts.forEach((h, i) => batch.set(doc(db, 'pages', meta.id, 'chunks', String(i)), { html: h }));
   for (let i = parts.length; i < prevN; i++) batch.delete(doc(db, 'pages', meta.id, 'chunks', String(i)));
@@ -797,6 +903,13 @@ async function savePage(meta, html) {
 }
 
 async function deletePage(page) {
+  // The live copy goes first; Firestore keeps documents under a deleted page otherwise.
+  const live = page.editWith ? (await getDocs(collection(db, 'pages', page.id, 'live'))).docs : [];
+  for (let i = 0; i < live.length; i += 400) {
+    const b = writeBatch(db);
+    live.slice(i, i + 400).forEach(d => b.delete(d.ref));
+    await b.commit();
+  }
   const batch = writeBatch(db);
   for (let i = 0; i < Math.max(1, page.n || 1); i++) batch.delete(doc(db, 'pages', page.id, 'chunks', String(i)));
   batch.delete(doc(db, 'pages', page.id));
