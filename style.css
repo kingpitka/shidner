@@ -251,3 +251,6 @@ table.grid .muted { color: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
   .sidebar, .tile, .tree .folder > button svg { transition: none; }
 }
+
+.export-row { display: flex; align-items: baseline; gap: 8px; padding: 4px 0; }
+#export-pages { margin: 12px 0; }

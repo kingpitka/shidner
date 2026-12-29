@@ -9,6 +9,7 @@ import {
   writeBatch, serverTimestamp, onSnapshot,
 } from 'https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js';
 import { firebaseConfig, ADMIN_USERNAME, USER_EMAIL_DOMAIN } from './firebase-config.js';
+import { toSheet, plannerSeed, hash } from './sheet-export.js?v=1';
 
 // ---------------------------------------------------------------- helpers
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -93,6 +94,7 @@ function fatal(err) {
 async function onAuth(user) {
   S.user = user;
   closeFrame(true);
+  resetExport();
   if (!user) {
     S.pages = []; show('#login'); setMode('signin');
     if (loginNotice) { setLoginError(loginNotice); loginNotice = ''; }
@@ -108,6 +110,7 @@ async function onAuth(user) {
   $('#nav-admin').hidden = !S.isAdmin;
   renderTree();
   route();
+  startExport();
 }
 
 async function ensureProfile(user) {
@@ -200,7 +203,7 @@ function wireApp() {
   window.addEventListener('hashchange', route);
   window.addEventListener('message', onFrameMessage);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flushSave();
+    if (document.visibilityState === 'hidden') flushSave().then(exportWaiting);
     else checkRemote();
   });
   window.addEventListener('focus', checkRemote);
@@ -552,6 +555,7 @@ function startLive(f) {
       else if (Object.keys(ops).length) postLive(f, ops, false);
     }
     liveStatus(f);
+    if (!first && Object.keys(ops).length) exportSoon(f.pageId);
   }, err => {
     console.error(err);
     if (S.frame !== f) return;
@@ -592,6 +596,7 @@ async function closeFrame(silent) {
     S.frame.unsub?.();
     if (!silent) await flushSave();
     clearTimeout(S.frame.timer);
+    if (!silent) exportWaiting();
     S.frame = null;
   }
   $('#frame-host').replaceChildren();
@@ -638,6 +643,7 @@ async function doSave() {
       const res = await saveUserData(pageId, json, f.n || 0);
       f.savedJSON = json; f.rev = res.rev; f.n = res.n;
       if (S.frame === f && !f.pending) setSync('saved', 'Saved');
+      exportSoon(pageId);
     } catch (err) {
       console.error(err);
       if (err.code === 'too-large') {
@@ -676,6 +682,91 @@ async function checkRemote() {
       toast(f.readOnly ? 'Updated with the latest changes.' : 'Updated with changes from another browser.');
     }
   } catch {}
+}
+
+// ---------------------------------------------------------------- Google Sheet export (admin only)
+// Chosen pages are copied to a Google Sheet, one tab each: at sign-in, and shortly after a change.
+// The link holds a key, so it's kept with the admin's own saved data and never in this repo.
+// Page ids can't start with "_", so this document never collides with a page's data.
+const EXPORT_WAIT = 20000;
+const X = { cfg: null, timers: new Map(), queue: Promise.resolve(), status: new Map(), warned: false };
+const exportRef = () => doc(db, 'users', S.user.uid, 'pageData', '_export');
+const exportOn = id => !!(S.isAdmin && X.cfg?.link && X.cfg.pages.includes(id) && pageById(id));
+
+function resetExport() {
+  X.timers.forEach(clearTimeout);
+  Object.assign(X, { cfg: null, timers: new Map(), queue: Promise.resolve(), status: new Map(), warned: false });
+}
+async function loadExport() {
+  const d = (await getDoc(exportRef())).data() || {};
+  X.cfg = { link: d.link || '', pages: Array.isArray(d.pages) ? d.pages : [], sent: d.sent || {} };
+  return X.cfg;
+}
+async function startExport() {
+  if (!S.isAdmin) return;
+  try { (await loadExport()).pages.forEach(id => exportPage(id)); } catch (err) { console.warn('Sheet export not started:', err); }
+}
+function exportSoon(id) {
+  if (!exportOn(id)) return;
+  clearTimeout(X.timers.get(id));
+  X.timers.set(id, setTimeout(() => exportPage(id), EXPORT_WAIT));
+}
+function exportWaiting() { for (const id of [...X.timers.keys()]) exportPage(id); }
+// One at a time, always from the saved copy in the database, so the sheet never gets an older version.
+function exportPage(id, force = false) {
+  clearTimeout(X.timers.get(id)); X.timers.delete(id);
+  const cfg = X.cfg;
+  return X.queue = X.queue.then(async () => {
+    if (X.cfg !== cfg || !exportOn(id)) return;
+    try {
+      const page = pageById(id);
+      const items = page.editWith?.length
+        ? Object.fromEntries((await getDocs(collection(db, 'pages', id, 'live'))).docs.map(d => [d.id, String(d.data().v ?? '')]))
+        : (await loadUserData(id)).items;
+      const body = JSON.stringify(toSheet(page.title, items, plannerSeed(await loadPageHtml(page))));
+      const mark = hash(cfg.link + body);
+      if (!force && cfg.sent[id] === mark) { X.status.set(id, 'Up to date'); return; }
+      // text/plain keeps this a simple request; Apps Script can't answer a CORS preflight.
+      const res = await fetch(cfg.link, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body });
+      const out = await res.json();
+      if (!out.ok) throw new Error(out.error === 'denied' ? 'the key in the link is wrong' : out.error || 'the sheet refused it');
+      cfg.sent[id] = mark;
+      X.status.set(id, `Sent ${out.rows} rows at ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`);
+      await setDoc(exportRef(), { sent: { [id]: mark } }, { merge: true });
+    } catch (err) {
+      console.error('Sheet export:', err);
+      X.status.set(id, `Not sent: ${err instanceof TypeError ? 'can’t reach the sheet' : err.message}`);
+      if (!X.warned) { X.warned = true; toast('A page didn’t reach the Google Sheet. See Admin.', 5000); }
+    }
+  }).finally(renderExportStatus);
+}
+
+async function renderExport() {
+  const box = $('#export-pages');
+  try { if (!X.cfg) await loadExport(); } catch (err) { box.innerHTML = `<p class="error">${esc(friendlyError(err))}</p>`; return; }
+  $('#export-link').value = X.cfg.link;
+  // Before the first save, suggest the tool pages. Pacts has its own export, so it isn't suggested.
+  const on = p => X.cfg.link ? X.cfg.pages.includes(p.id) : /^(time|timekeep|trip|trip board|planner|.*week planner)$/i.test(String(p.title).trim());
+  box.innerHTML = S.pages.map(p => `<label class="export-row"><input type="checkbox" value="${esc(p.id)}" ${on(p) ? 'checked' : ''}> ${esc(p.title)} <span class="muted" data-status="${esc(p.id)}"></span></label>`).join('');
+  renderExportStatus();
+  $('#export-form').onsubmit = async e => {
+    e.preventDefault();
+    const link = $('#export-link').value.trim();
+    if (link && !/^https:\/\/script\.google\.com\/\S+\/exec\?key=[^&\s]+$/.test(link)) return toast('The link should look like https://script.google.com/…/exec?key=…', 5000);
+    const pages = [...box.querySelectorAll('input:checked')].map(i => i.value);
+    try {
+      await setDoc(exportRef(), { link, pages, sent: {} });
+      X.cfg = { link, pages, sent: {} };
+      X.status.clear(); renderExportStatus();
+      if (!link) return toast('Export turned off.');
+      toast('Saved. Sending now…');
+      pages.forEach(id => { X.status.set(id, 'Sending…'); exportPage(id, true); });
+      renderExportStatus();
+    } catch (err) { toast(friendlyError(err), 5000); }
+  };
+}
+function renderExportStatus() {
+  document.querySelectorAll('[data-status]').forEach(el => { el.textContent = X.status.get(el.dataset.status) || ''; });
 }
 
 // ---------------------------------------------------------------- account
@@ -733,12 +824,22 @@ async function renderAdmin() {
     <div class="table-wrap"><table class="grid" id="pages-table"></table></div>
   </div>
   <div class="panel">
+    <h2>Google Sheet export</h2>
+    <p class="note">Ticked pages are copied to your Google Sheet, one tab each, when you sign in and about 20 seconds after a change. Each copy replaces that page’s tab. Pacts sends its own days to the sheet, so leave it unticked.</p>
+    <form id="export-form" novalidate>
+      <label class="field"><span>Export link</span><input id="export-link" type="url" autocomplete="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec?key=…"></label>
+      <div id="export-pages"></div>
+      <button class="btn primary" type="submit">Save and send</button>
+    </form>
+  </div>
+  <div class="panel">
     <h2>Users</h2>
     <p class="note">Deleting an account signs that person out for good and erases their saved data. The username stays reserved; to remove the login itself, delete it under Authentication in the Firebase console.</p>
     <div class="table-wrap"><table class="grid" id="users-table"><tbody><tr><td class="muted">Loading…</td></tr></tbody></table></div>
   </div>`;
   renderPagesTable();
   wireAdmin();
+  renderExport();
   renderUsersTable();
 }
 
