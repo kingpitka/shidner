@@ -6,10 +6,11 @@ import {
 } from 'https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js';
 import {
   getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, collection, query, where,
-  writeBatch, serverTimestamp, onSnapshot,
+  writeBatch, runTransaction, serverTimestamp, onSnapshot,
 } from 'https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js';
 import { firebaseConfig, ADMIN_USERNAME, USER_EMAIL_DOMAIN } from './firebase-config.js';
-import { toSheet, plannerSeed, hash } from './sheet-export.js?v=1';
+import { toSheet, plannerSeed, hash } from './sheet-export.js?v=2';
+import { TOOLS, EntryError, applyEntry } from './sheet-inbox.js?v=1';
 
 // ---------------------------------------------------------------- helpers
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -204,9 +205,9 @@ function wireApp() {
   window.addEventListener('message', onFrameMessage);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushSave().then(exportWaiting);
-    else checkRemote();
+    else comeBack();
   });
-  window.addEventListener('focus', checkRemote);
+  window.addEventListener('focus', comeBack);
   window.addEventListener('beforeunload', e => {
     const f = S.frame;
     if (f && (f.pending || f.saving || f.liveBusy)) { flushSave(); e.preventDefault(); e.returnValue = ''; }
@@ -381,28 +382,33 @@ async function loadPageHtml(page) {
 // ---------------------------------------------------------------- saved data (per user, per page)
 const dataRef = (pageId, i = 0, uid = S.user.uid) => doc(db, 'users', uid, 'pageData', i ? `${pageId}~${i}` : pageId);
 
-async function loadUserData(pageId, uid = S.user.uid) {
-  const meta = await getDoc(dataRef(pageId, 0, uid));
+async function loadUserData(pageId, uid = S.user.uid, get = getDoc) {
+  const meta = await get(dataRef(pageId, 0, uid));
   if (!meta.exists()) return { exists: false, items: {}, rev: null, n: 0 };
   const m = meta.data();
   const n = Math.max(1, m.n || 1);
-  const rest = await Promise.all(Array.from({ length: n - 1 }, (_, k) => getDoc(dataRef(pageId, k + 1, uid))));
+  const rest = await Promise.all(Array.from({ length: n - 1 }, (_, k) => get(dataRef(pageId, k + 1, uid))));
   const json = [m.c0 || '', ...rest.map(s => (s.exists() ? s.data().c || '' : ''))].join('');
   let items = {};
   try { items = JSON.parse(json || '{}') || {}; } catch { items = {}; }
   return { exists: true, items, rev: m.rev || null, n };
 }
 
-async function saveUserData(pageId, json, prevN) {
+// Works with a batch or a transaction.
+function putUserData(batch, pageId, json, prevN) {
   const parts = chunk(json);
   if (parts.length > MAX_DATA_CHUNKS) throw Object.assign(new Error('too large'), { code: 'too-large' });
   const rev = `${Date.now().toString(36)}-${CLIENT}`;
-  const batch = writeBatch(db);
   batch.set(dataRef(pageId), { n: parts.length, c0: parts[0], rev, updatedAt: serverTimestamp() });
   for (let i = 1; i < parts.length; i++) batch.set(dataRef(pageId, i), { c: parts[i] });
   for (let i = parts.length; i < prevN; i++) batch.delete(dataRef(pageId, i));
-  await batch.commit();
   return { rev, n: parts.length };
+}
+async function saveUserData(pageId, json, prevN) {
+  const batch = writeBatch(db);
+  const res = putUserData(batch, pageId, json, prevN);
+  await batch.commit();
+  return res;
 }
 
 // ---------------------------------------------------------------- the page frame
@@ -689,13 +695,13 @@ async function checkRemote() {
 // The link holds a key, so it's kept with the admin's own saved data and never in this repo.
 // Page ids can't start with "_", so this document never collides with a page's data.
 const EXPORT_WAIT = 20000;
-const X = { cfg: null, timers: new Map(), queue: Promise.resolve(), status: new Map(), warned: false };
+const X = { cfg: null, timers: new Map(), queue: Promise.resolve(), status: new Map(), warned: false, inbox: '', inboxAt: 0 };
 const exportRef = () => doc(db, 'users', S.user.uid, 'pageData', '_export');
 const exportOn = id => !!(S.isAdmin && X.cfg?.link && X.cfg.pages.includes(id) && pageById(id));
 
 function resetExport() {
   X.timers.forEach(clearTimeout);
-  Object.assign(X, { cfg: null, timers: new Map(), queue: Promise.resolve(), status: new Map(), warned: false });
+  Object.assign(X, { cfg: null, timers: new Map(), queue: Promise.resolve(), status: new Map(), warned: false, inbox: '', inboxAt: 0 });
 }
 async function loadExport() {
   const d = (await getDoc(exportRef())).data() || {};
@@ -704,7 +710,11 @@ async function loadExport() {
 }
 async function startExport() {
   if (!S.isAdmin) return;
-  try { (await loadExport()).pages.forEach(id => exportPage(id)); } catch (err) { console.warn('Sheet export not started:', err); }
+  try {
+    await loadExport();
+    checkInbox();   // first, so the copies that follow include what it adds
+    X.cfg.pages.forEach(id => exportPage(id));
+  } catch (err) { console.warn('Sheet export not started:', err); }
 }
 function exportSoon(id) {
   if (!exportOn(id)) return;
@@ -741,6 +751,85 @@ function exportPage(id, force = false) {
   }).finally(renderExportStatus);
 }
 
+// ---------------------------------------------------------------- Google Sheet inbox (admin only)
+// Entries waiting in the sheet's Inbox tab are added to the admin's saved data at sign-in and when the
+// tab comes back into view. Each one is saved in the same transaction as a note of its id in
+// pageData/_inbox, so it can't go in twice, even with Shidner open in two places.
+const INBOX_EVERY = 30000;
+const inboxRef = () => doc(db, 'users', S.user.uid, 'pageData', '_inbox');
+
+async function comeBack() {
+  await checkRemote();
+  if (S.isAdmin && X.cfg?.link && Date.now() - X.inboxAt > INBOX_EVERY) checkInbox();
+}
+async function callSheet(link, body) {
+  const res = await fetch(link, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify(body) });
+  return res.json();
+}
+function checkInbox() {
+  const cfg = X.cfg;
+  if (!cfg?.link) return;
+  X.inboxAt = Date.now();
+  return X.queue = X.queue.then(async () => {
+    if (X.cfg !== cfg) return;
+    const got = await callSheet(cfg.link, { action: 'inbox' });
+    if (!got.ok) { X.inbox = got.error === 'bad tab' ? 'The Google script needs its update before entries can come in.' : `Not checked: ${got.error}`; return; }
+    const results = [];
+    let added = 0;
+    for (const row of got.entries) {
+      if (X.cfg !== cfg) return;
+      let r;
+      try { r = await takeEntry(row); if (r.fresh) added++; }
+      catch (err) {
+        if (!(err instanceof EntryError)) { console.error('Inbox:', err); continue; }   // stays in the sheet for next time
+        r = { status: 'error', result: err.message };
+      }
+      results.push({ id: row.id, status: r.status, result: r.result });
+    }
+    const bad = results.filter(r => r.status === 'error').length, left = got.entries.length - results.length;
+    X.inbox = `Checked at ${new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}${added ? ` · ${added} added` : ''}${bad ? ` · ${bad} couldn’t be added` : ''}${left ? ` · ${left} will be retried` : ''}`;
+    if (added || bad) toast(`From your sheet: ${[added && `${added} added`, bad && `${bad} couldn’t be added (see its Inbox tab)`].filter(Boolean).join(', ')}.`, 5000);
+    if (results.length) await callSheet(cfg.link, { action: 'inbox-done', results });
+  }).catch(err => { console.error('Inbox:', err); X.inbox = 'Not checked: can’t reach the sheet'; }).finally(renderExportStatus);
+}
+async function takeEntry(row) {
+  const mark = hash(`${row.tool}|${row.entry}`), title = TOOLS[String(row.tool).trim().toLowerCase()];
+  const pages = title ? S.pages.filter(p => title.test(String(p.title).trim())) : [];
+  if (pages.length !== 1) throw new EntryError(pages.length ? `More than one page is called ${row.tool}` : `No page for “${row.tool}”`);
+  const page = pages[0];
+  if (page.editWith?.length) throw new EntryError(`${page.title} is edited together with others, which the inbox can’t write to yet`);
+  const html = await loadPageHtml(page);
+  // If the page is open or opening, put it away first so it can't save an older copy over this.
+  const showing = () => S.route.startsWith('#/p/') && decodeURIComponent(S.route.slice(4)) === page.id;
+  const wasShowing = showing();
+  let out;
+  if (wasShowing) {
+    await flushSave();
+    if (S.frame?.pending) throw new Error('unsaved changes');   // offline; try again later
+    openSeq++;
+    if (S.frame?.pageId === page.id) await closeFrame();
+    pageStatus('Updating…');
+  }
+  try {
+    out = await runTransaction(db, async tx => {
+      const seen = (await tx.get(inboxRef())).data()?.done?.[row.id];
+      if (seen) {
+        if (seen.mark !== mark) throw new EntryError('That ID was already used for a different entry');
+        return { status: 'done', result: seen.result };
+      }
+      const data = await loadUserData(page.id, S.user.uid, ref => tx.get(ref));
+      const { items, note } = applyEntry(row, data.items, { html, seed: plannerSeed(html) });
+      putUserData(tx, page.id, JSON.stringify(items), data.n);
+      tx.set(inboxRef(), { done: { [row.id]: { mark, result: note, page: page.id, at: Date.now() } } }, { merge: true });
+      return { status: 'done', result: note, fresh: true };
+    });
+    if (out.fresh) exportSoon(page.id);
+    return out;
+  } finally {
+    if (showing() && (wasShowing || out?.fresh)) await openPage(page.id, { reload: true });
+  }
+}
+
 async function renderExport() {
   const box = $('#export-pages');
   try { if (!X.cfg) await loadExport(); } catch (err) { box.innerHTML = `<p class="error">${esc(friendlyError(err))}</p>`; return; }
@@ -766,6 +855,8 @@ async function renderExport() {
   };
 }
 function renderExportStatus() {
+  const inbox = $('#inbox-status');
+  if (inbox) inbox.textContent = X.inbox;
   document.querySelectorAll('[data-status]').forEach(el => { el.textContent = X.status.get(el.dataset.status) || ''; });
 }
 
@@ -831,6 +922,7 @@ async function renderAdmin() {
       <div id="export-pages"></div>
       <button class="btn primary" type="submit">Save and send</button>
     </form>
+    <p class="note">Entries waiting in the sheet’s Inbox tab are added to Time, Trips, Planner and Pacts when you sign in or come back to this tab. <span id="inbox-status"></span></p>
   </div>
   <div class="panel">
     <h2>Users</h2>

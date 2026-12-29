@@ -3,7 +3,8 @@
 const TZ = 'America/Anchorage';
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const MAX_CELL = 45000;   // Google Sheets allows 50,000 characters in a cell
-const RESERVED = ['days', 'pacts', 'export log'];   // tabs the Pacts export and the script keep for themselves
+const RESERVED = ['days', 'pacts', 'export log', 'inbox'];   // tabs the Pacts export and the script keep for themselves
+const SECRET = /^pacts-export:link$/;   // holds a key, so it stays out of the sheet
 
 const parse = v => { try { return JSON.parse(v); } catch { return undefined; } };
 const isObj = v => !!v && typeof v === 'object';
@@ -48,7 +49,7 @@ function plainRows(items) {
     if (isObj(v) && Object.keys(v).length) for (const k of Object.keys(v)) walk(item, path ? `${path}.${k}` : k, v[k]);
     else rows.push([item, path, isObj(v) || v == null ? '' : v]);
   };
-  for (const k of Object.keys(items).sort()) { const v = parse(items[k]); walk(k, '', v === undefined ? items[k] : v); }
+  for (const k of Object.keys(items).filter(k => !SECRET.test(k)).sort()) { const v = parse(items[k]); walk(k, '', v === undefined ? items[k] : v); }
   return { header: ['Item', 'Field', 'Value'], rows };
 }
 

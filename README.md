@@ -17,7 +17,8 @@ A personal project lab. Every page sits behind a login, pages are organized in a
 | `style.css` | All styles and design tokens |
 | `app.js` | Sign-in, tree, page frames, saving, admin tools |
 | `sheet-export.js` | Turns saved data into rows for the Google Sheet |
-| `sheet-export.gs` | The Google Apps Script that receives those rows |
+| `sheet-inbox.js` | Adds entries from the sheet's Inbox tab to saved data |
+| `sheet-export.gs` | The Google Apps Script between the two |
 | `firebase-config.js` | Your Firebase project settings and the admin username |
 | `firestore.rules` | Database access rules, pasted into the Firebase console |
 
@@ -42,6 +43,7 @@ A personal project lab. Every page sits behind a login, pages are organized in a
 - **Update a page:** *Replace* uploads a new HTML file. Users' saved data for that page is kept.
 - **Back up:** *Export all pages* downloads one file you can import again later.
 - **Export to a Google Sheet:** *Admin → Google Sheet export*. Tick pages and paste the web app link from `sheet-export.gs`. Each page gets its own tab, refreshed when you sign in and after changes. Only the admin's data is sent. Pacts has its own export under its Settings.
+- **Add entries from the Google Sheet:** rows in the sheet's `Inbox` tab (ID, Added, Tool, Entry) are added to the admin's Time, Trips, Planner or Pacts at sign-in and when you come back to the tab. The entry format is described at the top of each section in `sheet-inbox.js`. Status and Result show what happened. Pages with *Edits with* filled in aren't supported.
 - **Remove a user:** *Delete* in the Users table signs them out for good and erases their saved data. The username stays reserved. To remove the login itself: Firebase console → *Authentication → Users*.
 - **Change your password:** click your username in the top bar.
 
