@@ -26,6 +26,10 @@ service cloud.firestore {
     function sharedWithMe(page) {
       return active() && usernameFromToken() in page.get('shareWith', []);
     }
+    // The admin can let listed usernames change a page's live copy ("Edits with" in Admin).
+    function editsWithMe(page) {
+      return active() && usernameFromToken() in page.get('editWith', []);
+    }
     function pageDoc(pageId) {
       return get(/databases/$(database)/documents/pages/$(pageId)).data;
     }
@@ -59,19 +63,36 @@ service cloud.firestore {
       }
     }
 
-    // The page registry. Signed-in users see visible pages and pages shared with them;
+    // The page registry. Signed-in users see visible pages and pages shared or edited with them;
     // the admin sees and edits everything.
     match /pages/{pageId} {
       allow get, list: if isAdmin()
         || (active() && resource.data.hidden == false)
-        || (active() && usernameFromToken() in resource.data.shareWith);
+        || (active() && usernameFromToken() in resource.data.shareWith)
+        || (active() && usernameFromToken() in resource.data.editWith);
       allow write: if isAdmin();
 
       match /chunks/{chunkId} {
         allow read: if isAdmin()
           || (active() && pageDoc(pageId).hidden == false)
-          || sharedWithMe(pageDoc(pageId));
+          || sharedWithMe(pageDoc(pageId))
+          || editsWithMe(pageDoc(pageId));
         allow write: if isAdmin();
+      }
+
+      // The live copy of a page people edit together: one small document per item.
+      // "Edits with" people read and write it, "Shared with" people only read it.
+      match /live/{itemId} {
+        allow read: if isAdmin()
+          || editsWithMe(pageDoc(pageId))
+          || sharedWithMe(pageDoc(pageId));
+        allow create, update: if (isAdmin() || editsWithMe(pageDoc(pageId)))
+          && request.resource.data.keys().hasOnly(['v', 'by', 'at'])
+          && request.resource.data.v is string
+          && request.resource.data.v.size() <= 50000
+          && request.resource.data.by == usernameFromToken()
+          && request.resource.data.at == request.time;
+        allow delete: if isAdmin() || editsWithMe(pageDoc(pageId));
       }
     }
   }

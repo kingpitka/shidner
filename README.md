@@ -7,7 +7,7 @@ A personal project lab. Every page sits behind a login, pages are organized in a
 - **GitHub Pages** serves only the shell: `index.html`, `style.css`, `app.js`.
 - **Firebase** (free Spark plan) handles accounts and stores everything else: the pages themselves and each user's saved data. The pages are not in this repo, so a hidden page stays private even though the repo is public.
 - **Pages run in a sandboxed frame.** Whatever a page saves to `localStorage` is copied to the signed-in user's account and restored in any browser. Pages need no changes to get this.
-- **Each user's data is private.** The admin can delete it but cannot read it. The one exception is a page the admin shares (below): the people it's shared with can read the admin's data for that page.
+- **Each user's data is private.** The admin can delete it but cannot read it. The one exception is a page the admin shares (below): the people it's shared with can read the admin's data for that page. A page edited together has one copy that everyone listed for it can read and change.
 
 ## Files
 
@@ -36,6 +36,7 @@ A personal project lab. Every page sits behind a login, pages are organized in a
 - **Reorder:** lower *Order* numbers come first. A folder sorts by its lowest-numbered page.
 - **Hide a page from other users:** untick *Visible*. You still see it, marked *hidden*.
 - **Share a page read-only:** type usernames in *Shared with*, separated by commas. Those people see the page even if it's hidden, showing *your* saved data for it, marked *read-only*; nothing they do there is saved. The page can check `window.shidner.readOnly` to hide its own edit buttons. Clear the box to stop sharing.
+- **Edit a page together:** type usernames in *Edits with*. The page then has one live copy: everyone listed, plus you, sees changes as they happen, and people in *Shared with* can watch it. Only pages that use `window.shidner.live` support this (Trip board does). Have people create their accounts before you add their names. Clear the box to go back to separate copies; the live copy is kept until you delete the page.
 - **Update a page:** *Replace* uploads a new HTML file. Users' saved data for that page is kept.
 - **Back up:** *Export all pages* downloads one file you can import again later.
 - **Remove a user:** *Delete* in the Users table signs them out for good and erases their saved data. The username stays reserved. To remove the login itself: Firebase console → *Authentication → Users*.
