@@ -420,6 +420,8 @@ async function saveUserData(pageId, json, prevN) {
 // A page edited together also gets window.shidner.live: on(fn) is called with {full, ops} (every item
 // first, then changes as people make them) and set(ops) writes. ops maps an item name to a string, or
 // to null to delete it.
+// The nSuns page also gets window.shidner.pacts(id, {date, exercise}) when the admin is signed in. It adds
+// one workout to the admin's Pacts page and resolves to {ok, result}.
 function shimScript(token, items, parentOrigin, info) {
   const safe = v => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   const data = safe(items);
@@ -429,7 +431,11 @@ var info=${safe(info)},heard=null;
 if(info.live)info.live=Object.freeze({
 on:function(fn){heard=fn;parent.postMessage({shidner:TOKEN,type:'live-on'},PARENT);},
 set:function(ops){if(!RO)parent.postMessage({shidner:TOKEN,type:'live-set',ops:ops},PARENT);}});
-window.addEventListener('message',function(e){if(e.source===parent&&e.data&&e.data.shidner===TOKEN&&heard)heard({full:!!e.data.full,ops:e.data.ops});});
+var asked={};
+if(info.pacts)info.pacts=function(id,entry){return new Promise(function(done){asked[id]=done;parent.postMessage({shidner:TOKEN,type:'pacts',id:id,entry:entry},PARENT);});};
+window.addEventListener('message',function(e){var d=e.data;if(e.source!==parent||!d||d.shidner!==TOKEN)return;
+if(d.pacts){var done=asked[d.pacts];delete asked[d.pacts];if(done)done({ok:!!d.ok,result:String(d.result||'')});return;}
+if(heard)heard({full:!!d.full,ops:d.ops});});
 try{Object.defineProperty(window,'shidner',{value:Object.freeze(info),configurable:true});}catch(e){}
 var own=function(k){return Object.prototype.hasOwnProperty.call(data,k);};
 function send(){clearTimeout(timer);timer=null;if(RO)return;try{parent.postMessage({shidner:TOKEN,type:'set',items:data},PARENT);}catch(e){}}
@@ -512,7 +518,8 @@ function mountFrame(page, html, items, data, shared = false, live = false) {
   el.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads');
   el.setAttribute('allow', 'clipboard-write; fullscreen');
   const readOnly = shared || (live && !liveEdit(page));
-  const info = { readOnly, owner: shared ? (page.shareFromName || '') : S.username, user: S.username, live };
+  const pacts = sendsToPacts(page) && !readOnly;
+  const info = { readOnly, owner: shared ? (page.shareFromName || '') : S.username, user: S.username, live, ...(pacts ? { pacts } : {}) };
   el.srcdoc = injectShim(html, shimScript(token, items, location.origin, info));
   const host = $('#frame-host');
   S.frame?.unsub?.();
@@ -522,7 +529,7 @@ function mountFrame(page, html, items, data, shared = false, live = false) {
   S.frame = {
     pageId: page.id, token, el, savedJSON: JSON.stringify(items), rev: data.rev, n: data.n,
     pending: null, pendingJSON: null, saving: false, timer: null, again: false,
-    readOnly, dataUid: shared ? page.shareFrom : S.user.uid,
+    readOnly, pacts, dataUid: shared ? page.shareFrom : S.user.uid,
     live, liveItems: null, liveBusy: 0, heard: false, unsub: null,
   };
   if (live) startLive(S.frame);
@@ -625,6 +632,10 @@ function onFrameMessage(e) {
   }
   if (f.live && d.type === 'live-set') {
     if (!f.readOnly && d.ops && typeof d.ops === 'object') writeLive(f, d.ops);
+    return;
+  }
+  if (d.type === 'pacts') {
+    if (f.pacts) workoutToPacts(f, d);
     return;
   }
   if (d.type !== 'set' || typeof d.items !== 'object' || f.readOnly) return;
@@ -791,6 +802,25 @@ function checkInbox() {
     if (added || bad) toast(`From your sheet: ${[added && `${added} added`, bad && `${bad} couldn’t be added (see its Inbox tab)`].filter(Boolean).join(', ')}.`, 5000);
     if (results.length) await callSheet(cfg.link, { action: 'inbox-done', results });
   }).catch(err => { console.error('Inbox:', err); X.inbox = 'Not checked: can’t reach the sheet'; }).finally(renderExportStatus);
+}
+// A workout finished on the nSuns page goes to the admin's own Pacts the same way a sheet entry does.
+// Nobody else's page gets this: see info.pacts in mountFrame.
+const sendsToPacts = page => S.isAdmin && /nsuns/i.test(page.title);
+async function workoutToPacts(f, { id, entry }) {
+  const uid = S.user.uid;
+  const job = X.queue.then(() => {
+    if (!S.isAdmin || S.user?.uid !== uid) throw new EntryError('Signed out');
+    if (!/^[a-z0-9]{1,24}$/i.test(id)) throw new EntryError('That workout has no usable id');
+    return takeEntry({ id: `nsuns-${id}`, tool: 'pacts', entry: JSON.stringify({ op: 'day', date: entry?.date, exercise: [entry?.exercise || {}] }) });
+  });
+  X.queue = job.catch(() => {});
+  let back;
+  try { back = { ok: true, result: (await job).result }; }
+  catch (err) {
+    if (!(err instanceof EntryError)) console.error('Pacts:', err);
+    back = { ok: false, result: err instanceof EntryError ? err.message : friendlyError(err) };
+  }
+  if (S.frame === f) f.el.contentWindow?.postMessage({ shidner: f.token, pacts: id, ...back }, '*');
 }
 async function takeEntry(row) {
   const mark = hash(`${row.tool}|${row.entry}`), title = TOOLS[String(row.tool).trim().toLowerCase()];
