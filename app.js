@@ -274,6 +274,11 @@ const pageTag = p => liveEdit(p) ? 'live' : sharedView(p) || liveView(p) ? 'read
 function sortPages() {
   S.pages.sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || String(a.title).localeCompare(String(b.title)));
 }
+// Tools with their own address in this repo, because they need what a page frame can't have (GPS, offline
+// use, room for photos). Only the admin sees them listed; the address itself is open to anyone.
+const TOOLS_HERE = [{ id: 'trail-reports', title: 'Trail Reports', folder: 'Tools', order: 190, href: 'trail/' }];
+const listedPages = () => S.isAdmin ? [...S.pages, ...TOOLS_HERE] : S.pages;
+const pageHref = p => p.href || `#/p/${encodeURIComponent(p.id)}`;
 const pageById = id => S.pages.find(p => p.id === id);
 const folderParts = p => String(p.folder || '').split('/').map(s => s.trim()).filter(Boolean);
 
@@ -310,7 +315,7 @@ function entries(node) {
 const CARET = '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 3l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>';
 function renderTree() {
   const q = $('#filter').value.trim().toLowerCase();
-  const pages = q ? S.pages.filter(p => `${p.title} ${p.folder || ''}`.toLowerCase().includes(q)) : S.pages;
+  const pages = listedPages().filter(p => !q || `${p.title} ${p.folder || ''}`.toLowerCase().includes(q));
   const collapsed = new Set(lsGet('shidner:collapsed', []));
   const current = S.route.startsWith('#/p/') ? decodeURIComponent(S.route.slice(4)) : '';
   const renderNode = node => '<ul>' + entries(node).map(e => {
@@ -322,7 +327,7 @@ function renderTree() {
     }
     const p = e.page;
     const tag = pageTag(p);
-    return `<li><a href="#/p/${encodeURIComponent(p.id)}" class="${p.hidden && S.isAdmin ? 'is-hidden' : ''}"${p.id === current ? ' aria-current="page"' : ''}>`
+    return `<li><a href="${esc(pageHref(p))}" class="${p.hidden && S.isAdmin ? 'is-hidden' : ''}"${p.id === current ? ' aria-current="page"' : ''}>`
       + `<span>${esc(p.title)}</span>${tag ? `<span class="tag">${tag}</span>` : ''}</a></li>`;
   }).join('') + '</ul>';
   $('#tree').innerHTML = pages.length ? renderNode(buildTree(pages))
@@ -364,14 +369,14 @@ async function route() {
 }
 
 function renderHome() {
-  const tops = entries(buildTree(S.pages));
+  const tops = entries(buildTree(listedPages()));
   const loose = tops.filter(e => e.kind === 'page').map(e => e.page);
   const groups = tops.filter(e => e.kind === 'folder').map(e => ({ name: e.node.name, pages: flatten(e.node) }));
   if (loose.length) groups.unshift({ name: 'Pages', pages: loose });
   const tile = p => {
     const sub = folderParts(p).slice(1).join(' / ');
     const label = [sub, pageTag(p)].filter(Boolean).join(' · ');
-    return `<a class="tile" href="#/p/${encodeURIComponent(p.id)}"><strong>${esc(p.title)}</strong>${label ? `<span>${esc(label)}</span>` : ''}</a>`;
+    return `<a class="tile" href="${esc(pageHref(p))}"><strong>${esc(p.title)}</strong>${label ? `<span>${esc(label)}</span>` : ''}</a>`;
   };
   $('#view-home').innerHTML = `<div class="hero"><h1>Welcome, ${esc(S.username)}</h1><p>${S.pages.length} page${S.pages.length === 1 ? '' : 's'} in the lab.</p></div>`
     + groups.map(g => `<section class="group"><h2>${esc(g.name)}</h2><div class="cards">${g.pages.map(tile).join('')}</div></section>`).join('')

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Trail Reports">
+<meta name="theme-color" content="#f5f0e8">
+<title>Trail Reports</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="vendor/leaflet.css">
+<style>
+:root { --ink:#0d0d0d; --paper:#f5f0e8; --paper-2:#ece5d7; --card:#fbf8f2; --rule:#d6cdbd; --muted:#6b655a; --hot:#ff3c00; --blue:#0057ff; --danger:#b82000;
+  --display:"Bebas Neue",Impact,"Arial Narrow",sans-serif; --mono:"DM Mono",ui-monospace,Menlo,Consolas,monospace; }
+* { box-sizing:border-box; }
+html,body { height:100%; margin:0; }
+body { background:var(--paper); color:var(--ink); font:15px/1.45 var(--mono); -webkit-text-size-adjust:100%; -webkit-tap-highlight-color:transparent; }
+[hidden] { display:none !important; }
+button,input,textarea { font:inherit; color:inherit; }
+button { cursor:pointer; touch-action:manipulation; }
+:focus-visible { outline:3px solid var(--blue); outline-offset:2px; }
+h1,h2 { font-family:var(--display); font-weight:400; letter-spacing:.03em; line-height:1; margin:0; }
+h1 { font-size:2.6rem; } h2 { font-size:1.5rem; margin:26px 0 10px; }
+p { margin:0 0 12px; } .muted { color:var(--muted); } small,.small { font-size:.82rem; }
+.view { height:100%; height:100dvh; }
+.scroll { overflow-y:auto; padding:calc(18px + env(safe-area-inset-top)) 16px calc(32px + env(safe-area-inset-bottom)); }
+.col { max-width:640px; margin:0 auto; }
+.bar { display:flex; align-items:center; gap:10px; justify-content:space-between; margin-bottom:14px; }
+.btn { display:inline-flex; align-items:center; justify-content:center; min-height:46px; padding:8px 16px; background:var(--card); border:2px solid var(--ink); text-align:center; }
+.btn.primary { background:var(--ink); color:var(--paper); } .btn.hot { background:var(--hot); color:#0d0d0d; }
+.btn.danger { border-color:var(--danger); color:var(--danger); } .btn.wide { width:100%; } .btn:disabled { opacity:.5; }
+.btn.link { border:0; background:none; padding:8px 4px; text-decoration:underline; text-underline-offset:3px; }
+.row { display:flex; gap:10px; flex-wrap:wrap; } .row > .btn { flex:1 1 130px; }
+.field { display:block; margin-bottom:14px; } .field > span { display:block; margin-bottom:4px; font-size:.85rem; }
+input[type=text],input[type=url],textarea { width:100%; min-height:46px; padding:10px 12px; background:#fff; border:2px solid var(--ink); border-radius:0; font-size:16px; }
+textarea { min-height:96px; resize:vertical; }
+.list { list-style:none; margin:0; padding:0; border-top:2px solid var(--ink); }
+.list > li { border-bottom:1px solid var(--rule); }
+.list button.item { display:flex; gap:12px; align-items:center; width:100%; min-height:54px; padding:10px 2px; background:none; border:0; text-align:left; }
+.item .grow { flex:1; min-width:0; overflow-wrap:anywhere; } .item .num { white-space:nowrap; }
+.chip { flex:none; width:20px; height:20px; border:2px solid var(--ink); }
+.badge { flex:none; display:grid; place-items:center; width:26px; height:26px; border-radius:50%; font-size:.8rem; font-weight:500; }
+.hint { background:var(--paper-2); padding:12px 14px; margin:0 0 16px; font-size:.88rem; }
+
+#hike { display:flex; flex-direction:column; }
+#mapwrap { position:relative; flex:1 1 auto; min-height:130px; border-bottom:2px solid var(--ink); background:#e9e4d8; }
+#map { position:absolute; inset:0; background:#e9e4d8; font:inherit; z-index:0; }
+.over { position:absolute; z-index:2; }
+#topleft { top:calc(8px + env(safe-area-inset-top)); left:8px; max-width:calc(100% - 104px); }
+#gps { display:inline-block; padding:4px 9px; background:var(--card); border:2px solid var(--ink); font-size:.8rem; }
+#gps[data-bad=true] { background:var(--hot); color:#0d0d0d; }
+#locate { right:8px; bottom:8px; width:46px; padding:0; }
+#mapmsg { left:8px; right:8px; bottom:8px; display:flex; gap:10px; align-items:center; justify-content:space-between; background:var(--card); border:2px solid var(--ink); padding:8px 10px; }
+#panel { flex:none; padding:10px 10px calc(10px + env(safe-area-inset-bottom)); }
+#report { flex:1 1 58%; overflow-y:auto; padding:16px 16px calc(32px + env(safe-area-inset-bottom)); }
+#hike[data-mode=report] #mapwrap { flex:0 0 38%; }
+.stat { display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin:0 2px 8px; }
+.stat b { font:400 2.3rem/1 var(--display); letter-spacing:.02em; } .stat span { text-align:right; overflow-wrap:anywhere; }
+#cats { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-bottom:8px; }
+.cat { min-height:58px; padding:4px 3px; border:2px solid var(--ink); font-size:.76rem; line-height:1.15; overflow-wrap:anywhere; }
+.cat[aria-pressed=true] { outline:4px solid var(--blue); outline-offset:1px; }
+@media (max-width:340px) { .cat { font-size:.68rem; } }
+.tools { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; } .tools .btn { min-height:56px; padding:4px 2px; font-size:.86rem; }
+.strip { display:flex; height:16px; border:2px solid var(--ink); margin:12px 0; } .strip i { display:block; height:100%; }
+
+dialog { width:min(560px,100%); max-width:100%; max-height:92dvh; margin:auto auto 0; padding:18px 16px calc(18px + env(safe-area-inset-bottom)); border:2px solid var(--ink); background:var(--paper); color:inherit; overflow-y:auto; }
+dialog::backdrop { background:rgba(13,13,13,.5); }
+dialog h2 { margin:0 0 4px; }
+.pics { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 12px; } .pics button { padding:0; border:2px solid var(--ink); background:none; line-height:0; } .pics img { width:92px; height:92px; object-fit:cover; }
+.catgrid { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin:12px 0; }
+.editcat { display:grid; grid-template-columns:50px 1fr 46px; gap:8px; padding:12px 0; border-bottom:1px solid var(--rule); }
+.editcat input[type=color] { width:50px; height:46px; padding:2px; border:2px solid var(--ink); background:#fff; } .editcat .desc { grid-column:2 / 4; }
+#pocket { position:fixed; inset:0; z-index:2000; background:#000; color:#8a8a8a; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:18px; text-align:center; touch-action:none; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; }
+#pocket b { font:400 4rem/1 var(--display); } #pocket button { background:#000; color:#8a8a8a; border:2px solid #555; padding:22px 30px; touch-action:none; }
+#toast { position:fixed; z-index:3000; left:12px; right:12px; top:calc(12px + env(safe-area-inset-top)); max-width:560px; margin:auto; background:var(--ink); color:var(--paper); padding:12px 14px; }
+.pin { display:grid; place-items:center; border-radius:50%; background:#fff; border:2px solid var(--ink); font:500 12px/1 var(--mono); }
+.me { border-radius:50%; background:var(--blue); border:3px solid #fff; box-shadow:0 0 0 2px var(--ink); }
+.leaflet-control-attribution { font-size:9px; }
+@media (min-width:900px) { #hike { flex-direction:row; } #hike #mapwrap, #hike[data-mode=report] #mapwrap { flex:1; border-bottom:0; border-right:2px solid var(--ink); } #panel,#report { flex:0 0 430px; } }
+</style>
+</head>
+<body>
+<section id="home" class="view scroll" hidden><div class="col"></div></section>
+<section id="settings" class="view scroll" hidden><div class="col"></div></section>
+<section id="hike" class="view" hidden>
+  <div id="mapwrap">
+    <div id="map"></div>
+    <div id="topleft" class="over"><span id="gps" role="status"></span></div>
+    <button id="gear" class="btn over" type="button" style="top:calc(8px + env(safe-area-inset-top));right:8px;padding:4px 10px;font-size:.8rem">Setup</button>
+    <button id="locate" class="btn over" type="button" aria-label="Center the map"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M11 1v5M11 16v5M1 11h5M16 11h5"/></svg></button>
+    <div id="mapmsg" class="over" hidden></div>
+  </div>
+  <div id="panel" hidden>
+    <div class="stat"><b id="miles"></b><span id="now"></span></div>
+    <div id="cats" role="group" aria-label="Trail class"></div>
+    <div class="tools">
+      <button class="btn hot" id="t-photo" type="button">Photo</button>
+      <button class="btn" id="t-note" type="button">Note</button>
+      <button class="btn" id="t-pocket" type="button">Pocket</button>
+      <button class="btn" id="t-stop" type="button">Pause</button>
+    </div>
+  </div>
+  <div id="report" hidden></div>
+</section>
+<dialog id="sheet"></dialog>
+<div id="pocket" hidden><b></b><p>Recording. Keep the app open;<br>don’t press the lock button.</p><button type="button">Hold to open</button></div>
+<div id="toast" role="status" hidden></div>
+<input id="cam" type="file" accept="image/*" capture="environment" hidden>
+<input id="lib" type="file" accept="image/*" multiple hidden>
+<noscript>Trail Reports needs JavaScript turned on.</noscript>
+<script src="vendor/leaflet.js"></script>
+<script type="module" src="trail.js"></script>
+</body>
+</html>
