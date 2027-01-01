@@ -51,6 +51,7 @@ A personal project lab. Every page sits behind a login, pages are organized in a
 ## Good to know
 
 - Anyone who finds the site's address can create an account and see every visible page. Hide anything personal.
+- On phones and tablets the screen stays on while the site is open and in view. Switching apps or pressing the lock button still turns it off as usual, and battery saver can override it.
 - Each page can save about 4 MB of data per user.
 - The free plan allows 50,000 reads and 20,000 writes a day, far more than personal use needs.
 - Pages that relied on the old site's browser storage (Wrangell Trails) import that data the first time you open them in the same browser.

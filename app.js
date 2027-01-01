@@ -31,6 +31,7 @@ const fmtDate = ts => { const d = ts?.toDate?.(); return d ? d.toLocaleDateStrin
 const slugify = s => s.toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/ß/g, 'ss')
   .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'page';
 
+let awake = null, askingAwake = false;   // screen lock state, used by keepAwake
 let toastTimer;
 function toast(msg, ms = 2600) {
   const t = $('#toast');
@@ -208,11 +209,27 @@ function wireApp() {
     else comeBack();
   });
   window.addEventListener('focus', comeBack);
+  document.addEventListener('visibilitychange', keepAwake);
+  window.addEventListener('click', keepAwake, true);
+  keepAwake();
   window.addEventListener('beforeunload', e => {
     const f = S.frame;
     if (f && (f.pending || f.saving || f.liveBusy)) { flushSave(); e.preventDefault(); e.returnValue = ''; }
   });
 }
+
+// Keeps a phone or tablet from dimming and locking while the site is on screen. The phone drops the
+// lock whenever the site goes out of view, and some only grant it after a tap, so this runs again on
+// every return and tap (the page frame reports its own taps, which don't reach the shell).
+async function keepAwake() {
+  if (askingAwake || (awake && !awake.released) || document.visibilityState !== 'visible') return;
+  if (!navigator.wakeLock || !matchMedia('(pointer: coarse)').matches) return;
+  askingAwake = true;
+  try { awake = await navigator.wakeLock.request('screen'); }
+  catch {}                                    // refused, e.g. battery saver; the next tap tries again
+  finally { askingAwake = false; }
+}
+
 function setNav(open) {
   $('#app').classList.toggle('nav-open', open);
   $('#menu-btn').setAttribute('aria-expanded', String(open));
@@ -460,6 +477,7 @@ window.addEventListener('pagehide',function(){if(timer)send();});
 var lastTitle=null;function sendTitle(){var t=String(document.title||'');if(t===lastTitle)return;lastTitle=t;try{parent.postMessage({shidner:TOKEN,type:'title',title:t},PARENT);}catch(e){}}
 try{var td=Object.getOwnPropertyDescriptor(Document.prototype,'title');Object.defineProperty(document,'title',{configurable:true,enumerable:true,get:function(){return td.get.call(document);},set:function(v){td.set.call(document,v);sendTitle();}});}catch(e){}
 document.addEventListener('DOMContentLoaded',sendTitle);
+window.addEventListener('click',function(){parent.postMessage({shidner:TOKEN,type:'tap'},PARENT);},true);
 document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[href]');if(!a||a.target)return;var h=a.getAttribute('href')||'';if(/^(https?:|mailto:|tel:)/i.test(h)){a.target='_blank';a.rel='noopener';}},true);
 })();<\/script>`;
 }
@@ -621,6 +639,7 @@ function onFrameMessage(e) {
   if (!f || e.source !== f.el.contentWindow) return;
   const d = e.data;
   if (!d || d.shidner !== f.token) return;
+  if (d.type === 'tap') { keepAwake(); return; }
   if (d.type === 'title') {                  // the page's own title (e.g. a running clock) goes on the browser tab
     if (typeof d.title === 'string') document.title = d.title.trim().slice(0, 120) || pageById(f.pageId)?.title || 'Shidner';
     return;
