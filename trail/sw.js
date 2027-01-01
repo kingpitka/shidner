@@ -1,8 +1,8 @@
 // Keeps Trail Reports working without a signal. Bump VERSION whenever any file in this folder changes,
 // or phones keep the old copy.
-const VERSION = 'trail-app-1';
+const VERSION = 'trail-app-2';
 const TILE_CACHE = 'trail-tiles';     // filled here and by "Save this area"; kept across versions
-const FILES = ['./', 'trail.js', 'core.js', 'pdf.js', 'vendor/leaflet.js', 'vendor/leaflet.css', 'vendor/jspdf.umd.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
+const FILES = ['./', 'trail.js', 'core.js', 'pdf.js', 'score.js', 'guide.js', 'vendor/leaflet.js', 'vendor/leaflet.css', 'vendor/jspdf.umd.min.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => e.waitUntil((async () => {
   const c = await caches.open(VERSION);

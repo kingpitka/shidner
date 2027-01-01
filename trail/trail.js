@@ -1,10 +1,12 @@
 // Trail Reports: record a hike, label the trail as you walk, add photos and notes, export a PDF, save to Drive.
 // Everything is kept on the phone first (IndexedDB), so it all works without a signal.
 import {
-  DEFAULT_CATS, LONG_GAP, MI, addFix, atTime, byClass, catOf, clock, coords, day, dist, dropSeg, fileSafe, gpx, inkOn, lastPt, longDay,
+  DEFAULT_CATS, LONG_GAP, addFix, atTime, byClass, carry, catOf, clock, coords, day, dist, dropSeg, fileSafe, gpx, inkOn, lastPt, longDay,
   miles, nearest, notesText, photoName, segLen, sortedNotes, splitSeg, stretches, switchCat, totalLen,
 } from './core.js';
 import { TILES, tileUrl, buildPdf } from './pdf.js';
+import { buildGuide } from './guide.js';
+import { FALL, GRADES, KINDS, TECH, looksOneWay, scoreHike, sectionsText, whyText } from './score.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -15,7 +17,7 @@ const HOME = [61.43, -142.92];   // McCarthy
 
 // ---------------------------------------------------------------- storage
 const SKEY = 'trail-reports.v1';
-const cfg = Object.assign({ cats: clone(DEFAULT_CATS), by: '', drive: '', active: null, paused: false }, (() => { try { return JSON.parse(localStorage.getItem(SKEY)) || {}; } catch { return {}; } })());
+const cfg = Object.assign({ cats: clone(DEFAULT_CATS), by: '', mode: 'work', drive: '', active: null, paused: false }, (() => { try { return JSON.parse(localStorage.getItem(SKEY)) || {}; } catch { return {}; } })());
 const saveCfg = () => { try { localStorage.setItem(SKEY, JSON.stringify(cfg)); } catch {} };
 
 let dbp;
@@ -62,6 +64,40 @@ const urls = [];
 const picUrl = blob => { const u = URL.createObjectURL(blob); urls.push(u); return u; };
 const catButton = (c, on) => `<button type="button" class="cat" data-cat="${esc(c.id)}" aria-pressed="${!!on}" style="background:${esc(c.color)};color:${inkOn(c.color)}">${esc(c.name)}</button>`;
 
+// Play mode grades a hike for other hikers. The mode is set when a hike starts; older reports are all work.
+const playing = h => h?.mode === 'play';
+const noteName = (h, n, num) => playing(h) ? n.name || n.kind || 'Stop' : `Note ${num}`;
+const makePdf = (h, photos) => (playing(h) ? buildGuide : buildPdf)(h, photos);
+const textFor = (h, photos) => {
+  if (!playing(h)) return notesText(h, photos);
+  const s = scoreHike(h);
+  return notesText(h, photos, [`Score ${s.score.toFixed(1)}, ${s.band.name}`, `${s.mi} miles, ${s.ft} ft, technicality ${s.tech}, exposure ${s.exp}`, ...(h.tagline ? ['', h.tagline] : []), '',
+    ...sectionsText(h).flatMap(c => [`Mile ${miles(c.from)} to ${miles(c.to)}, ${c.cat.name}${c.why ? `: ${c.why}` : ''}`, ...(c.note ? [c.note] : [])])]);
+};
+
+// Why a section has its grade: the reasons on Matthew's sheet, plus his own words.
+const whyHtml = s => `${TECH.map(g => `<p class="pick-h">${g.name}</p><div class="pick" data-group>${g.items.map(([id, name]) => `<button type="button" data-why="${id}" aria-pressed="${!!s.why?.includes(id)}">${name}</button>`).join('')}</div>`).join('')}
+  <p class="pick-h">If you fall</p><div class="pick">${[1, 2].map(n => `<button type="button" data-exp="${n}" aria-pressed="${s.exp === n}">${FALL[n].replace('You can fall and', 'You could')}</button>`).join('')}</div>
+  <label class="field"><span>Notes for hikers</span><textarea data-wnote placeholder="Loose scree; stay left of the gully">${esc(s.note)}</textarea></label>`;
+function wireWhy(s, after) {
+  $$('[data-why]', sheet).forEach(b => { b.onclick = () => {
+    const on = b.getAttribute('aria-pressed') !== 'true', row = $$('[data-why]', b.parentElement);
+    s.why = (s.why || []).filter(id => !row.some(r => r.dataset.why === id));
+    if (on) s.why.push(b.dataset.why);
+    row.forEach(r => r.setAttribute('aria-pressed', String(on && r === b))); after();
+  }; });
+  $$('[data-exp]', sheet).forEach(b => { b.onclick = () => {
+    s.exp = s.exp === +b.dataset.exp ? 0 : +b.dataset.exp;
+    $$('[data-exp]', sheet).forEach(r => r.setAttribute('aria-pressed', String(s.exp === +r.dataset.exp))); after();
+  }; });
+  $('[data-wnote]', sheet).oninput = e => { s.note = e.target.value; H.rev++; saveSoon(); };
+}
+function whySheet() {
+  const s = H.segs.at(-1), g = catOf(H, s.cat);
+  openSheet(`<h2>Why ${esc(g.name.toLowerCase())}?</h2><p class="muted small">Recording carries on. You can fill this in later too.</p>${whyHtml(s)}<button class="btn primary wide" data-do="ok">Done</button>`, () => { if (H) { save(); if (recording()) liveStats(); } });
+  wireWhy(s, save); $('[data-do=ok]', sheet).onclick = () => sheet.close();
+}
+
 // ---------------------------------------------------------------- map
 let map, trackLayer, pinLayer, me, lines = [], follow = true, mapTap = null;
 function ensureMap() {
@@ -91,7 +127,7 @@ function drawPins() {
   pinLayer.clearLayers();
   sortedNotes(H).forEach((n, i) => {
     if (n.lat == null) return;
-    L.marker([n.lat, n.lng], { icon: L.divIcon({ className: '', html: `<div class="pin" style="width:28px;height:28px">${i + 1}</div>`, iconSize: [28, 28] }), title: `Note ${i + 1}` })
+    L.marker([n.lat, n.lng], { icon: L.divIcon({ className: '', html: `<div class="pin" style="width:28px;height:28px">${i + 1}</div>`, iconSize: [28, 28] }), title: `${i + 1}. ${noteName(H, n, i + 1)}` })
       .on('click', () => { if (!mapTap) noteSheet(n.id); }).addTo(pinLayer);
   });
 }
@@ -179,11 +215,13 @@ function liveStats() {
   $('#miles').textContent = `${miles(totalLen(H))} mi`;
   const seg = H.segs.at(-1);
   $('#now').textContent = `${catOf(H, seg.cat).name}: ${miles(segLen(seg))} mi`;
+  if (playing(H)) { const w = [whyText(seg), seg.note].filter(Boolean).join('. '); $('#why').textContent = w ? `Why: ${w}` : 'Say why it’s this grade'; }
   if (!$('#pocket').hidden) $('#pocket b').textContent = $('#miles').textContent;
 }
 function drawPanel() {
   const cur = H.segs.at(-1).cat;
   $('#cats').innerHTML = H.cats.filter(c => !c.gone || c.id === cur).map(c => catButton(c, c.id === cur)).join('');
+  $('#cats').classList.toggle('five', playing(H)); $('#why').hidden = !playing(H); $('#t-note').textContent = playing(H) ? 'Feature' : 'Note';
   $('#t-stop').textContent = cfg.paused ? 'Resume' : 'Pause';
   $('#t-pocket').textContent = cfg.paused ? 'Finish' : 'Pocket';
   $('#t-pocket').classList.toggle('primary', cfg.paused);
@@ -192,8 +230,9 @@ function drawPanel() {
 $('#cats').addEventListener('click', e => {
   const b = e.target.closest('[data-cat]'); if (!b) return;
   switchCat(H, b.dataset.cat); navigator.vibrate?.(40);
-  drawPanel(); drawTrack(); save();
+  drawPanel(); drawTrack(); save(); if (playing(H)) whySheet();
 });
+$('#why').addEventListener('click', whySheet);
 $('#gear').addEventListener('click', () => showSettings());
 $('#t-stop').addEventListener('click', () => { cfg.paused ? resume() : pause(); });
 $('#t-pocket').addEventListener('click', () => { if (cfg.paused) finish(); else pocket(); });
@@ -201,12 +240,13 @@ function pause() { cfg.paused = true; saveCfg(); save(); drawPanel(); gpsLabel()
 function resume() {
   cfg.paused = false; saveCfg();
   const s = H.segs.at(-1);
-  if (s.pts.length) H.segs.push({ cat: s.cat, gap: true, pts: [] });   // no line across the pause
+  if (s.pts.length) H.segs.push({ ...carry(s), gap: true, pts: [] });   // no line across the pause
   save(); drawPanel(); drawTrack(); startGps(); keepAwake();
 }
 function finish() {
   H.segs = H.segs.filter(s => s.pts.length > 1 || (s.pts.length && H.segs.length === 1));
   if (!H.segs.length) H.segs = [{ cat: H.cats[0].id, gap: false, pts: [] }];
+  if (playing(H) && H.oneway == null) H.oneway = looksOneWay(H);
   H.ended = Date.now(); cfg.active = null; cfg.paused = false; saveCfg(); stopGps(); keepAwake();
   me?.remove(); touch(); showHike(H.id);
 }
@@ -239,7 +279,7 @@ async function toJpeg(file) {
 }
 function newNote(at = Date.now()) {
   const live = recording(), p = live ? (Date.now() - fixAt < 120000 ? fix : lastPt(H)) : null;
-  const n = { id: uid(), t: at, at: live ? at : (lastPt(H)?.[2] ?? at), lat: p ? p[0] : null, lng: p ? p[1] : null, text: '', photos: [] };
+  const n = { id: uid(), t: at, at: live ? at : (lastPt(H)?.[2] ?? at), lat: p ? p[0] : null, lng: p ? p[1] : null, text: '', photos: [], ...(playing(H) ? { kind: '', name: '' } : {}) };
   return n;
 }
 let camNote = null, camNew = null;    // the note a picked photo belongs to, or one made where the photo button was pressed
@@ -272,10 +312,12 @@ async function noteSheet(id, focus) {
   const n = H.notes.find(x => x.id === id); if (!n) return;
   const num = sortedNotes(H).indexOf(n) + 1, w = atTime(H, n.at);
   const pics = (await Promise.all(n.photos.map(getPhoto))).filter(Boolean);
-  const done = () => { if (!H) return; if (!n.text.trim() && !n.photos.length) H.notes = H.notes.filter(x => x !== n); touch(); drawPins(); if (!recording()) drawReport(); };
-  openSheet(`<h2>Note ${num}</h2><p class="muted small">Mile ${miles(w.m)}, ${esc(catOf(H, w.cat).name)}, ${clock(n.t)}${n.lat == null ? '. Not on the map yet' : ''}</p>
+  const done = () => { if (!H) return; if (!n.text.trim() && !n.photos.length && !n.kind && !n.name) H.notes = H.notes.filter(x => x !== n); touch(); drawPins(); if (!recording()) drawReport(); };
+  const play = playing(H);
+  openSheet(`<h2>${play ? `Stop ${num}` : `Note ${num}`}</h2><p class="muted small">Mile ${miles(w.m)}, ${esc(catOf(H, w.cat).name)}, ${clock(n.t)}${n.lat == null ? '. Not on the map yet' : ''}</p>
+    ${play ? `<div class="pick">${KINDS.map(k => `<button type="button" data-kind="${k}" aria-pressed="${n.kind === k}">${k}</button>`).join('')}</div><label class="field"><span>Name</span><input type="text" id="n-name" maxlength="60" placeholder="Jumbo Creek overlook" value="${esc(n.name)}"></label>` : ''}
     <div class="pics"></div>
-    <label class="field"><span>What’s here</span><textarea id="n-text" placeholder="Washout, 30 ft gone">${esc(n.text)}</textarea></label>
+    <label class="field"><span>What’s here</span><textarea id="n-text" placeholder="${play ? 'What’s worth stopping for' : 'Washout, 30 ft gone'}">${esc(n.text)}</textarea></label>
     <div class="row"><button class="btn" data-do="cam">Take photo</button><button class="btn" data-do="lib">Add from phone</button></div>
     <div class="row" style="margin-top:10px"><button class="btn" data-do="move">${n.lat == null ? 'Put on map' : 'Move pin'}</button><button class="btn danger" data-do="del">Delete</button></div>
     <button class="btn primary wide" data-do="ok" style="margin-top:10px">Done</button>`, done);
@@ -286,7 +328,10 @@ async function noteSheet(id, focus) {
   }
   const ta = $('#n-text');
   ta.oninput = () => { n.text = ta.value; H.rev++; saveSoon(); };
-  if (focus) ta.focus();
+  if (play) {
+    $('#n-name').oninput = e => { n.name = e.target.value; H.rev++; saveSoon(); };
+    $$('[data-kind]', sheet).forEach(b => { b.onclick = () => { n.kind = n.kind === b.dataset.kind ? '' : b.dataset.kind; $$('[data-kind]', sheet).forEach(r => r.setAttribute('aria-pressed', String(r.dataset.kind === n.kind))); H.rev++; saveSoon(); }; });
+  } else if (focus) ta.focus();
   const on = (k, f) => { $(`[data-do=${k}]`, sheet).onclick = f; };
   on('ok', () => sheet.close());
   on('cam', () => { camNote = n.id; $('#cam').click(); });
@@ -294,10 +339,10 @@ async function noteSheet(id, focus) {
   on('del', async () => {
     if (!confirm('Delete this note and its photos?')) return;
     for (const p of n.photos) await tx('photos', 'readwrite', s => { s.delete(p); });
-    n.text = ''; n.photos = []; sheet.close();
+    n.text = n.kind = n.name = ''; n.photos = []; sheet.close();
   });
   on('move', () => {
-    const keep = n.text || n.photos.length;
+    const keep = n.text || n.photos.length || n.kind || n.name;
     if (!keep) return toast('Write something or add a photo first.');
     sheet.close();
     askMapTap('Tap where this note goes', ll => {
@@ -323,12 +368,17 @@ function stretchSheet(i, pi) {
   const s = H.segs[i], info = stretches(H).find(x => x.i === i); if (!s || !info) return;
   const mid = pi > 0 && pi < s.pts.length - 1, live = recording() && i === H.segs.length - 1;
   openSheet(`<h2>Mile ${miles(info.from)} to ${miles(info.to)}</h2><p class="muted small">${miles(info.len)} mi, ${esc(info.cat.name)}</p>
-    <div class="catgrid">${H.cats.filter(c => !c.gone || c.id === s.cat).map(c => catButton(c, c.id === s.cat)).join('')}</div>
+    <div class="catgrid${playing(H) ? ' five' : ''}">${H.cats.filter(c => !c.gone || c.id === s.cat).map(c => catButton(c, c.id === s.cat)).join('')}</div>
+    ${playing(H) ? whyHtml(s) : ''}
     <div class="row">${mid ? '<button class="btn" data-do="split">Split where I tapped</button>' : ''}${live ? '' : '<button class="btn danger" data-do="del">Remove stretch</button>'}</div>
     ${mid || pi != null ? '' : '<p class="small muted" style="margin-top:12px">To split it, tap the line on the map where the trail changes.</p>'}
     <button class="btn primary wide" data-do="ok" style="margin-top:10px">Done</button>`);
   const after = () => { touch(); drawTrack(); if (recording()) drawPanel(); else drawReport(); };
-  $$('[data-cat]', sheet).forEach(b => { b.onclick = () => { s.cat = b.dataset.cat; after(); sheet.close(); }; });
+  $$('[data-cat]', sheet).forEach(b => { b.onclick = () => {
+    s.cat = b.dataset.cat; after(); if (!playing(H)) return sheet.close();
+    $$('[data-cat]', sheet).forEach(r => r.setAttribute('aria-pressed', String(r === b)));
+  }; });
+  if (playing(H)) { wireWhy(s, after); sheetClosed = after; }
   $('[data-do=ok]', sheet).onclick = () => sheet.close();
   const sp = $('[data-do=split]', sheet), del = $('[data-do=del]', sheet);
   if (sp) sp.onclick = () => { if (splitSeg(H, i, pi)) { after(); sheet.close(); stretchSheet(i + 1); toast('Split. Pick the class for the second part.'); } };
@@ -344,16 +394,21 @@ async function showHome() {
   const touchy = matchMedia('(pointer: coarse)').matches;
   $('#home .col').innerHTML = `<div class="bar"><h1>Trail Reports</h1><button class="btn" id="h-set">Settings</button></div>
     ${touchy && !standalone ? `<p class="hint">Before your first hike, add this page to your home screen (Share or the browser menu, then Add to Home Screen) and open it from there. It then opens without a signal, and the phone is less likely to clear it. Reports made in the browser don’t move over.</p>` : ''}
+    <div class="seg2" role="group" aria-label="Mode"><button type="button" data-mode="work" aria-pressed="${cfg.mode !== 'play'}">Work</button><button type="button" data-mode="play" aria-pressed="${cfg.mode === 'play'}">Play</button></div>
+    <p class="small muted" id="h-mode"></p>
     <label class="field"><span>Hike name</span><input type="text" id="h-name" list="h-names" autocomplete="off" placeholder="Nugget Creek"></label>
     <datalist id="h-names">${[...new Set(hikes.map(h => h.name))].map(n => `<option value="${esc(n)}">`).join('')}</datalist>
     <button class="btn hot wide" id="h-start">Start recording</button>
-    <h2>Reports</h2>${hikes.length ? `<ul class="list">${hikes.map(h => `<li><button class="item" data-id="${esc(h.id)}"><span class="grow">${esc(h.name)}<br><span class="small muted">${day(h.created)}${cfg.drive ? (inDrive(h) ? ', in Drive' : ', waiting for Drive') : ''}</span></span><span class="num">${h.ended ? `${miles(totalLen(h))} mi` : 'Recording'}</span></button></li>`).join('')}</ul>` : '<p class="muted">Your reports will be listed here.</p>'}
+    <h2>Reports</h2>${hikes.length ? `<ul class="list">${hikes.map(h => `<li><button class="item" data-id="${esc(h.id)}"><span class="grow">${esc(h.name)}<br><span class="small muted">${playing(h) ? 'Play' : 'Work'}, ${day(h.created)}${cfg.drive ? (inDrive(h) ? ', in Drive' : ', waiting for Drive') : ''}</span></span><span class="num">${h.ended ? playing(h) ? `${scoreHike(h).score.toFixed(1)}, ` : '' : ''}${h.ended ? `${miles(totalLen(h))} mi` : 'Recording'}</span></button></li>`).join('')}</ul>` : '<p class="muted">Your reports will be listed here.</p>'}
     ${standalone ? '' : '<p style="margin-top:28px"><a href="../">Back to Shidner</a></p>'}`;
+  const modes = () => { $('#h-mode').textContent = cfg.mode === 'play' ? 'A trail guide for other hikers: graded sections, sights and a difficulty score.' : 'A trail condition report: what shape it’s in and what needs fixing.'; $$('[data-mode]', $('#home')).forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === cfg.mode))); };
+  $$('[data-mode]', $('#home')).forEach(b => { b.onclick = () => { cfg.mode = b.dataset.mode; saveCfg(); modes(); }; }); modes();
   $('#h-set').onclick = showSettings;
   const go = async () => {
     const name = $('#h-name').value.replace(/\s+/g, ' ').trim();
     if (!name) { $('#h-name').focus(); return toast('Give the hike a name first.'); }
-    const h = { id: uid(), name, created: Date.now(), ended: null, by: cfg.by, summary: '', cats: clone(cfg.cats), segs: [{ cat: cfg.cats[0].id, gap: false, pts: [] }], notes: [], rev: 1, sent: 0 };
+    const play = cfg.mode === 'play', cats = clone(play ? GRADES.map(({ under, ...g }) => g) : cfg.cats);
+    const h = { id: uid(), mode: play ? 'play' : 'work', name, created: Date.now(), ended: null, by: cfg.by, summary: '', cats, segs: [{ cat: cats[0].id, gap: false, pts: [] }], notes: [], rev: 1, sent: 0 };
     await save(h); navigator.storage?.persist?.().catch(() => {});
     cfg.active = h.id; cfg.paused = false; saveCfg(); follow = true; showHike(h.id);
   };
@@ -372,20 +427,35 @@ async function showHike(id) {
   } else { me?.remove(); fitTrack(); $('#report').scrollTop = 0; drawReport(); }
 }
 function drawReport() {
-  const el = $('#report'), top = el.scrollTop, list = stretches(H), total = totalLen(H), notes = sortedNotes(H);
+  const el = $('#report'), top = el.scrollTop, list = stretches(H), total = totalLen(H), notes = sortedNotes(H), play = playing(H);
   el.innerHTML = `<div class="bar" style="margin-bottom:4px"><button class="btn link" id="r-back">All reports</button><button class="btn link" id="r-name">Rename</button></div>
     <h1 style="overflow-wrap:anywhere">${esc(H.name)}</h1><p class="muted small" style="margin-top:6px">${esc(longDay(H.created))}</p>
     <div class="row"><button class="btn hot" id="r-pdf">Export PDF</button><button class="btn" id="r-drive">${cfg.drive ? 'Save to Drive' : 'Connect Drive'}</button></div><p class="small muted" id="r-sync" style="margin-top:8px"></p>
-    <h2>${miles(total)} miles</h2><div class="strip" aria-hidden="true">${list.map(s => `<i style="width:${s.len / total * 100}%;background:${esc(s.cat.color)}"></i>`).join('')}</div>
+    ${play ? `<div class="score"><b id="sc-n"></b><span id="sc-b"></span></div>
+      <label class="check"><input type="checkbox" id="sc-one"${H.oneway ? ' checked' : ''}><span>Out and back, and I recorded one way</span></label>
+      <div class="nums">${[['mi', 'Distance, miles'], ['ft', 'Elevation, feet'], ['tech', 'Technicality'], ['exp', 'Exposure']].map(([k, n]) => `<label for="sc-${k}">${n}</label><input id="sc-${k}" data-k="${k}" inputmode="decimal" autocomplete="off" value="${esc(H.over?.[k] ?? '')}"><output id="so-${k}"></output>`).join('')}</div><p class="small muted" id="sc-why"></p>` : ''}
+    <h2>${miles(total)} miles${play ? ' recorded' : ''}</h2><div class="strip" aria-hidden="true">${list.map(s => `<i style="width:${s.len / total * 100}%;background:${esc(s.cat.color)}"></i>`).join('')}</div>
     <ul class="list">${byClass(H).map(r => `<li class="item" style="display:flex;gap:12px;align-items:center;padding:8px 2px"><span class="chip" style="background:${esc(r.cat.color)}"></span><span class="grow">${esc(r.cat.name)}</span><span>${miles(r.len)} mi, ${Math.round(r.share * 100)}%</span></li>`).join('')}</ul>
-    <h2>Summary</h2><label class="field"><span>Goes on the first page of the PDF</span><textarea id="r-sum">${esc(H.summary)}</textarea></label>
+    ${play ? `<h2>Write-up</h2><label class="field"><span>Tagline, a sentence or two for the first page</span><textarea id="r-tag" maxlength="260">${esc(H.tagline)}</textarea></label><label class="field"><span>Full write-up</span>` : '<h2>Summary</h2><label class="field"><span>Goes on the first page of the PDF</span>'}<textarea id="r-sum">${esc(H.summary)}</textarea></label>
     <label class="field"><span>Report by</span><input type="text" id="r-by" value="${esc(H.by)}"></label>
-    <h2>Notes and photos</h2>${notes.length ? `<ul class="list">${notes.map((n, i) => { const w = atTime(H, n.at), c = catOf(H, w.cat); return `<li><button class="item" data-note="${esc(n.id)}"><span class="badge" style="background:${esc(c.color)};color:${inkOn(c.color)}">${i + 1}</span><span class="grow">${esc(n.text.slice(0, 120)) || '<span class="muted">No text</span>'}<br><span class="small muted">Mile ${miles(w.m)}${n.photos.length ? `, ${n.photos.length} photo${n.photos.length > 1 ? 's' : ''}` : ''}</span></span></button></li>`; }).join('')}</ul>` : '<p class="muted">No notes yet.</p>'}
-    <button class="btn" id="r-add" style="margin-top:12px">Add a note</button>
-    <h2>Stretches</h2><p class="small muted">Tap one to change its class. Tap the line on the map to split it.</p>
-    <ul class="list">${list.map(s => `<li><button class="item" data-seg="${s.i}"><span class="chip" style="background:${esc(s.cat.color)}"></span><span class="grow">${esc(s.cat.name)}<br><span class="small muted">Mile ${miles(s.from)} to ${miles(s.to)}</span></span><span class="num">${miles(s.len)} mi</span></button></li>`).join('')}</ul>
+    <h2>${play ? 'Stops and photos' : 'Notes and photos'}</h2>${notes.length ? `<ul class="list">${notes.map((n, i) => { const w = atTime(H, n.at), c = catOf(H, w.cat); return `<li><button class="item" data-note="${esc(n.id)}"><span class="badge" style="background:${esc(c.color)};color:${inkOn(c.color)}">${i + 1}</span><span class="grow">${play && (n.name || n.kind) ? `${esc([n.name, n.kind].filter(Boolean).join(', '))}<br>` : ''}${esc(n.text.slice(0, 120)) || (play && (n.name || n.kind)) ? esc(n.text.slice(0, 120)) : '<span class="muted">No text</span>'}<br><span class="small muted">Mile ${miles(w.m)}${n.photos.length ? `, ${n.photos.length} photo${n.photos.length > 1 ? 's' : ''}` : ''}</span></span></button></li>`; }).join('')}</ul>` : `<p class="muted">${play ? 'No stops yet.' : 'No notes yet.'}</p>`}
+    <button class="btn" id="r-add" style="margin-top:12px">${play ? 'Add a stop' : 'Add a note'}</button>
+    <h2>${play ? 'Sections' : 'Stretches'}</h2><p class="small muted">${play ? 'Tap one to change its grade or say why.' : 'Tap one to change its class.'} Tap the line on the map to split it.</p>
+    <ul class="list">${list.map(s => `<li><button class="item" data-seg="${s.i}"><span class="chip" style="background:${esc(s.cat.color)}"></span><span class="grow">${esc(s.cat.name)}<br><span class="small muted">Mile ${miles(s.from)} to ${miles(s.to)}${play ? esc([whyText(s.seg), s.seg.note].filter(Boolean).map(t => `. ${t}`).join('')) || '. No reasons yet' : ''}</span></span><span class="num">${miles(s.len)} mi</span></button></li>`).join('')}</ul>
     <h2>More</h2><div class="row"><button class="btn" id="r-gpx">Export GPX</button><button class="btn" id="r-more">Keep recording</button><button class="btn danger" id="r-del">Delete report</button></div>`;
   el.scrollTop = top; syncLabel();
+  if (play) {
+    const show = () => {
+      const s = scoreHike(H); $('#sc-n').textContent = s.score.toFixed(1); $('#sc-n').style.background = s.band.color; $('#sc-b').textContent = `${s.band.name} difficulty`;
+      for (const [k, v] of [['mi', s.d], ['ft', s.e], ['tech', s.tech], ['exp', s.exp]]) { $(`#so-${k}`).textContent = (+v).toFixed(1); $(`#sc-${k}`).placeholder = s.auto[k]; }
+      $('#sc-why').textContent = `${s.noElev ? 'The phone gave no altitude, so type the elevation. ' : ''}${s.techWhy ? `Technicality: ${s.techWhy}. ` : ''}${s.fallWhy ? `Exposure: ${s.fallWhy}. ` : ''}Gray numbers come from the recording and your sections; type over one to change it.`;
+    };
+    show();
+    const changed = () => { H.rev++; saveSoon(); syncSoon(20000); show(); };
+    $('#sc-one').onchange = e => { H.oneway = e.target.checked; changed(); };
+    $$('[data-k]', el).forEach(i => { i.oninput = () => { const t = i.value.replace(/,/g, '').trim(), v = Number(t); H.over = { ...H.over }; if (t && isFinite(v) && v >= 0) H.over[i.dataset.k] = v; else delete H.over[i.dataset.k]; changed(); }; });
+    $('#r-tag').oninput = e => { H.tagline = e.target.value; H.rev++; saveSoon(); syncSoon(20000); };
+  }
   $('#r-back').onclick = async () => { if (saveTimer) await save(); showHome(); };
   $('#r-name').onclick = () => { const v = prompt('Hike name', H.name)?.replace(/\s+/g, ' ').trim(); if (v && v !== H.name) { H.name = v; touch(); drawReport(); } };
   $('#r-sum').oninput = e => { H.summary = e.target.value; H.rev++; saveSoon(); syncSoon(20000); };
@@ -409,7 +479,7 @@ function drawReport() {
 }
 
 // ---------------------------------------------------------------- export
-const pdfName = h => `${day(h.created)} ${fileSafe(h.name)} report.pdf`;
+const pdfName = h => `${day(h.created)} ${fileSafe(h.name)} ${playing(h) ? 'trail guide' : 'report'}.pdf`;
 function download(f) { const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); }
 // Home-screen apps on iPhone can't download, so phones get the share sheet (Save to Files, Mail, Messages).
 async function offer(files) {
@@ -427,7 +497,7 @@ async function exportPdf() {
   const b = $('#r-pdf'), h = H; b.disabled = true; b.textContent = 'Making PDF';
   try {
     if (saveTimer) await save();
-    const { blob, map: m } = await buildPdf(h, await hikePhotos(h.id));
+    const { blob, map: m } = await makePdf(h, await hikePhotos(h.id));
     if (m !== 'all') toast(m === 'none' ? 'No signal or saved map, so the map has no topo background.' : 'Part of the topo background is missing.', 6000);
     await offer([new File([blob], pdfName(h), { type: 'application/pdf' })]);
   } catch (e) { console.error(e); toast(`The PDF couldn’t be made: ${e.message}`, 7000); }
@@ -471,9 +541,9 @@ async function sync(loud) {
       if (!h.ended) continue;
       const rev = h.rev, stem = `${day(h.created)} ${folder}`;
       syncLabel('Saving the report to Drive');
-      await callDrive({ folder, name: `${stem} notes.txt`, id: `${h.id}-notes`, mime: 'text/plain', replace: true, data: await b64(new Blob([notesText(h, photos)])) }, link);
+      await callDrive({ folder, name: `${stem} notes.txt`, id: `${h.id}-notes`, mime: 'text/plain', replace: true, data: await b64(new Blob([textFor(h, photos)])) }, link);
       await callDrive({ folder, name: `${stem} track.gpx`, id: `${h.id}-track`, mime: 'application/gpx+xml', replace: true, data: await b64(new Blob([gpx(h)])) }, link);
-      await callDrive({ folder, name: pdfName(h), id: `${h.id}-pdf`, mime: 'application/pdf', replace: true, data: await b64((await buildPdf(h, photos)).blob) }, link); sent++;
+      await callDrive({ folder, name: pdfName(h), id: `${h.id}-pdf`, mime: 'application/pdf', replace: true, data: await b64((await makePdf(h, photos)).blob) }, link); sent++;
       const live = H?.id === h.id ? H : await getHike(h.id);
       if (live) { live.sent = rev; live.sentTo = link; await save(live); if (live.rev !== rev) again = true; }
     }
@@ -492,7 +562,7 @@ function showSettings() {
   const back = H?.id; view('settings');
   const el = $('#settings .col');
   el.innerHTML = `<div class="bar"><h1>Settings</h1><button class="btn" id="s-back">Done</button></div>
-    <h2>Trail classes</h2><p class="small muted">Changes apply to new hikes and the one you’re recording. Finished reports keep the classes they were made with.</p>
+    <h2>Trail classes for work mode</h2><p class="small muted">Changes apply to new hikes and the one you’re recording. Finished reports keep the classes they were made with.</p>
     <div id="s-cats"></div><div class="row" style="margin-top:12px"><button class="btn" id="s-add">Add a class</button><button class="btn" id="s-reset">Back to the 8 defaults</button></div>
     <h2>Google Drive</h2><p class="small muted">Photos, notes, track and PDF go to Trail Reports / hike name. Paste the link from your Google script.</p>
     <label class="field"><span>Drive link</span><input type="url" id="s-drive" autocomplete="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec?key=…" value="${esc(cfg.drive)}"></label>
@@ -501,7 +571,7 @@ function showSettings() {
     <h2>Your name</h2><label class="field"><span>Shown on reports</span><input type="text" id="s-by" value="${esc(cfg.by)}"></label>`;
   const store = async () => {
     saveCfg();
-    const id = cfg.active, h = id && (H?.id === id ? H : await getHike(id)); if (!h) return;
+    const id = cfg.active, h = id && (H?.id === id ? H : await getHike(id)); if (!h || playing(h)) return;
     // Removed classes stay in the hike being recorded while something still uses them.
     const used = new Set(h.segs.map(s => s.cat));
     h.cats = [...clone(cfg.cats), ...h.cats.filter(c => used.has(c.id) && !cfg.cats.some(k => k.id === c.id)).map(c => ({ ...c, gone: true }))];

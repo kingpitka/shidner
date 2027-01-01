@@ -5,7 +5,7 @@ export const TILES = 'https://basemap.nationalmap.gov/arcgis/rest/services/USGST
 export const tileUrl = (z, x, y) => TILES.replace('{z}', z).replace('{x}', x).replace('{y}', y);
 
 let lib;
-function loadLib() {
+export function loadLib() {
   return lib ||= new Promise((ok, no) => {
     const s = document.createElement('script');
     s.src = 'vendor/jspdf.umd.min.js';
@@ -28,7 +28,7 @@ async function tile(z, x, y, until) {
 }
 
 // Draws the track on a topo background. Without a signal or a saved map the background stays plain.
-export async function mapImage(h, W, H) {
+export async function mapImage(h, W, H, { wash = .25 } = {}) {
   const pts = h.segs.flatMap(s => s.pts);
   const notes = sortedNotes(h);
   const all = [...pts, ...notes.filter(n => n.lat != null).map(n => [n.lat, n.lng])];
@@ -50,7 +50,7 @@ export async function mapImage(h, W, H) {
     }
   }
   const drawn = (await Promise.allSettled(jobs)).filter(r => r.status === 'fulfilled').length;
-  if (drawn) { g.fillStyle = 'rgba(255,255,255,.25)'; g.fillRect(0, 0, W, H); }
+  if (drawn && wash) { g.fillStyle = `rgba(255,255,255,${wash})`; g.fillRect(0, 0, W, H); }
 
   const at = p => { const w = world(p[0], p[1]); return [w[0] * size - left, w[1] * size - top]; };
   g.lineJoin = g.lineCap = 'round';
@@ -76,7 +76,7 @@ export async function mapImage(h, W, H) {
   return { data: c.toDataURL('image/jpeg', .85), drawn: drawn === jobs.length ? 'all' : drawn ? 'some' : 'none' };
 }
 
-async function shrink(blob, max = 1300) {
+export async function shrink(blob, max = 1300) {
   const img = await createImageBitmap(blob), k = Math.min(1, max / Math.max(img.width, img.height));
   const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
   c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); img.close?.();
@@ -84,7 +84,7 @@ async function shrink(blob, max = 1300) {
 }
 
 // The built-in PDF fonts only know Western European letters.
-const plain = s => String(s ?? '').normalize('NFC').replace(/\t/g, '  ').replace(/[\u2192\u2794]/g, '->').replace(/\u2212/g, '-').replace(/[\u202f\u2009\u00a0]/g, ' ')
+export const plain = s => String(s ?? '').normalize('NFC').replace(/\t/g, '  ').replace(/[\u2192\u2794]/g, '->').replace(/\u2212/g, '-').replace(/[\u202f\u2009\u00a0]/g, ' ')
   .replace(/[^\n\x20-\x7e\xa1-\xff\u2013\u2014\u2018\u2019\u201c\u201d\u2022\u2026\u20ac\u2122\u0152\u0153\u0160\u0161\u017d\u017e\u0178]/gu, '').trim();
 
 // photos: Map of id -> { blob }

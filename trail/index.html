@@ -81,6 +81,14 @@ dialog h2 { margin:0 0 4px; }
 .me { border-radius:50%; background:var(--blue); border:3px solid #fff; box-shadow:0 0 0 2px var(--ink); }
 .leaflet-control-attribution { font-size:9px; }
 @media (min-width:900px) { #hike { flex-direction:row; } #hike #mapwrap, #hike[data-mode=report] #mapwrap { flex:1; border-bottom:0; border-right:2px solid var(--ink); } #panel,#report { flex:0 0 430px; } }
+.seg2 { display:grid; grid-template-columns:1fr 1fr; margin-bottom:14px; border:2px solid var(--ink); } .seg2 button { min-height:46px; border:0; background:var(--card); } .seg2 button[aria-pressed=true] { background:var(--ink); color:var(--paper); }
+#cats.five, .catgrid.five { grid-template-columns:repeat(5,1fr); } .five .cat { font-size:.7rem; } @media (max-width:360px) { .five .cat { font-size:.6rem; } }
+#why { width:100%; min-height:44px; margin-bottom:8px; padding:6px 10px; border:2px dashed var(--ink); background:none; text-align:left; font-size:.84rem; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+.pick { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 12px; } .pick button { min-height:44px; padding:6px 10px; border:2px solid var(--ink); background:var(--card); font-size:.84rem; } .pick button[aria-pressed=true] { background:var(--ink); color:var(--paper); }
+.pick-h { margin:0 0 4px; font-size:.85rem; }
+.score { display:flex; gap:16px; align-items:center; margin:18px 0 14px; } .score b { flex:none; display:grid; place-items:center; width:92px; height:92px; font:400 3.4rem/1 Helvetica,Arial,sans-serif; color:#000; box-shadow:2px 3px 5px rgba(0,0,0,.35); } .score span { font-size:1.05rem; }
+.nums { display:grid; grid-template-columns:1fr 96px 52px; gap:8px; align-items:center; margin-bottom:12px; } .nums input { width:100%; min-height:44px; padding:6px 8px; border:2px solid var(--ink); border-radius:0; background:#fff; font-size:16px; } .nums output { text-align:right; }
+.check { display:flex; gap:10px; align-items:center; min-height:44px; margin-bottom:10px; } .check input { width:24px; height:24px; accent-color:var(--ink); flex:none; }
 </style>
 </head>
 <body>
@@ -97,6 +105,7 @@ dialog h2 { margin:0 0 4px; }
   <div id="panel" hidden>
     <div class="stat"><b id="miles"></b><span id="now"></span></div>
     <div id="cats" role="group" aria-label="Trail class"></div>
+    <button id="why" type="button" hidden></button>
     <div class="tools">
       <button class="btn hot" id="t-photo" type="button">Photo</button>
       <button class="btn" id="t-note" type="button">Note</button>

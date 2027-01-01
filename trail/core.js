@@ -45,6 +45,8 @@ export function keepFix(prev, p) {
   if (d < Math.min(15, Math.max(6, acc * 0.8))) return false;   // standing still: GPS wanders a few metres
   return d / dt < 20;                                           // a jump faster than 45 mph is a bad reading
 }
+// A new stretch that goes on as the last one was: same class, same reasons. Its written note stays behind.
+export const carry = s => ({ cat: s.cat, ...(s.why ? { why: [...s.why] } : {}), ...(s.exp ? { exp: s.exp } : {}) });
 // Adds the point. Returns 'line', 'guess' (GPS was off for a while), 'break' (too long to join) or ''.
 export function addFix(h, p) {
   const prev = lastPt(h), seg = h.segs.at(-1);
@@ -53,7 +55,7 @@ export function addFix(h, p) {
   if (!keepFix(seg.pts.length ? prev : null, p)) return '';
   if (!seg.pts.length) { seg.pts.push(p); return 'line'; }
   const gap = p[2] - seen;
-  if (gap > LONG_GAP) { h.segs.push({ cat: seg.cat, gap: true, pts: [p] }); return 'break'; }
+  if (gap > LONG_GAP) { h.segs.push({ ...carry(seg), gap: true, pts: [p] }); return 'break'; }
   seg.pts.push(p);
   return gap > SHORT_GAP && dist(prev, p) > 60 ? 'guess' : 'line';
 }
@@ -80,7 +82,7 @@ export function nearest(h, lat, lng) {
 export function splitSeg(h, si, pi) {
   const s = h.segs[si];
   if (pi < 1 || pi > s.pts.length - 2) return false;
-  h.segs.splice(si, 1, { ...s, pts: s.pts.slice(0, pi + 1) }, { cat: s.cat, gap: false, pts: s.pts.slice(pi) });
+  h.segs.splice(si, 1, { ...s, pts: s.pts.slice(0, pi + 1) }, { ...carry(s), gap: false, pts: s.pts.slice(pi) });
   return true;
 }
 export function dropSeg(h, si) {
@@ -104,7 +106,7 @@ export function atTime(h, t) {
 // Stretches with their distances along the trail. Ones with no length are left out.
 export function stretches(h) {
   let m = 0;
-  return h.segs.map((s, i) => { const len = segLen(s), from = m; m += len; return { i, cat: catOf(h, s.cat), from, to: m, len, start: s.pts[0], gap: s.gap }; })
+  return h.segs.map((s, i) => { const len = segLen(s), from = m; m += len; return { i, cat: catOf(h, s.cat), from, to: m, len, start: s.pts[0], gap: s.gap, seg: s }; })
     .filter(s => s.len > 0);
 }
 export function byClass(h) {
@@ -131,18 +133,19 @@ export const photoName = ph => `${day(ph.t)} ${new Date(ph.t).toTimeString().sli
 export function gpx(h) {
   const x = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c])).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '');
   const iso = t => new Date(t).toISOString();
-  const wpts = sortedNotes(h).filter(n => n.lat != null).map((n, i) => `<wpt lat="${n.lat}" lon="${n.lng}"><time>${iso(n.t)}</time><name>Note ${i + 1}</name><desc>${x(n.text)}</desc></wpt>`);
-  const trks = h.segs.filter(s => s.pts.length > 1).map((s, i) => `<trk><name>${x(`${i + 1}. ${catOf(h, s.cat).name}`)}</name><desc>${x(catOf(h, s.cat).desc)}</desc><trkseg>`
+  const wpts = sortedNotes(h).filter(n => n.lat != null).map((n, i) => `<wpt lat="${n.lat}" lon="${n.lng}"><time>${iso(n.t)}</time><name>${x(n.name || n.kind || `Note ${i + 1}`)}</name><desc>${x(n.text)}</desc></wpt>`);
+  const trks = h.segs.filter(s => s.pts.length > 1).map((s, i) => `<trk><name>${x(`${i + 1}. ${catOf(h, s.cat).name}`)}</name><desc>${x(s.note || catOf(h, s.cat).desc)}</desc><trkseg>`
     + s.pts.map(p => `<trkpt lat="${p[0]}" lon="${p[1]}">${p[4] != null ? `<ele>${p[4].toFixed(1)}</ele>` : ''}<time>${iso(p[2])}</time></trkpt>`).join('') + '</trkseg></trk>');
   return `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Trail Reports" xmlns="http://www.topografix.com/GPX/1/1"><metadata><name>${x(h.name)}</name><time>${iso(h.created)}</time></metadata>\n${[...wpts, ...trks].join('\n')}\n</gpx>\n`;
 }
-export function notesText(h, photos) {
+export function notesText(h, photos, extra = []) {
   const out = [h.name, longDay(h.created) + (h.by ? ` · ${h.by}` : ''), `${miles(totalLen(h))} miles`, ''];
-  for (const r of byClass(h)) out.push(`${miles(r.len)} mi  ${r.cat.name}: ${r.cat.desc}`);
+  for (const r of byClass(h)) out.push(`${miles(r.len)} mi  ${r.cat.name}${r.cat.desc ? `: ${r.cat.desc}` : ''}`);
+  if (extra.length) out.push('', ...extra);
   if (h.summary) out.push('', h.summary);
   sortedNotes(h).forEach((n, i) => {
     const w = atTime(h, n.at);
-    out.push('', `${i + 1}. Mile ${miles(w.m)}, ${catOf(h, w.cat).name}, ${clock(n.t)}${n.lat != null ? `, ${coords([n.lat, n.lng])}` : ''}`);
+    out.push('', `${i + 1}. ${[n.kind, n.name].filter(Boolean).map(s => `${s}, `).join('')}Mile ${miles(w.m)}, ${catOf(h, w.cat).name}, ${clock(n.t)}${n.lat != null ? `, ${coords([n.lat, n.lng])}` : ''}`);
     if (n.text) out.push(n.text);
     for (const id of n.photos) { const p = photos.get(id); if (p) out.push(`Photo: ${photoName(p)}`); }
   });
